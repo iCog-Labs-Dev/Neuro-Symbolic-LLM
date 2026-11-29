@@ -187,9 +187,11 @@ def metadata(args: Any, bank: Any, queries: np.ndarray) -> dict[str, Any]:
         "bank_snapshot": bank.input_snapshot_sha256,
         "bank_records": len(bank.records),
         "query_sha256": hashlib.sha256(queries.tobytes()).hexdigest(),
-        "query_source": "supplied .npy; provenance supplied separately"
-        if args.queries
-        else "bank-key control; not held-out semantic relevance",
+        "query_source": (
+            "supplied .npy; provenance supplied separately"
+            if args.queries
+            else "bank-key control; not held-out semantic relevance"
+        ),
         "source_sha256": {
             path.name: digest(path)
             for path in sorted(Path(__file__).parent.glob("*.py"))
