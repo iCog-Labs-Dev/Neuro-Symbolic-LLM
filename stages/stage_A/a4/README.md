@@ -202,11 +202,50 @@ Review records contain text, expressions and attention weights, not human-review
 certification. These diagnostics do not replace capacity/retraining studies or
 shared Stage A residual/continual-learning evaluations.
 
+### Infrastructure benchmarks
+
+These opt-in bank/query controls require matching patterns and embeddings and an
+installed MORK bank. They read/verify the bank without modifying it; model
+weights, checkpoints and alignment labels are not required.
+
+| Command | Comparison |
+| --- | --- |
+| `search` | HNSW `efSearch` sweep versus exact cosine Flat |
+| `tcp-local` | Loopback TCP versus same-process Python callback |
+| `native-prototype` | Pinned-memory CUDA-FFI boundary versus Python callback |
+
+```bash
+python -m stages.stage_A.a4.benchmarks search --patterns data/a4/patterns.jsonl --embeddings data/a4/embeddings.jsonl --output runs/a4-search
+python -m stages.stage_A.a4.benchmarks tcp-local --patterns data/a4/patterns.jsonl --embeddings data/a4/embeddings.jsonl --output runs/a4-tcp-local
+python -m stages.stage_A.a4.benchmarks native-prototype --patterns data/a4/patterns.jsonl --embeddings data/a4/embeddings.jsonl --output runs/a4-native-prototype
+```
+
+Transport commands require Linux, CUDA-enabled JAX and a GPU; the prototype also
+requires a C++17 compiler, CUDA headers and `libcudart` (`--cuda-root` overrides
+discovery). Search requires FAISS but no GPU. Run hardware measurements manually,
+without competing workloads, rather than as CPU-only CI performance gates.
+
+Defaults are MORK `http://127.0.0.1:18000`, 256 bank-key queries, top-8, two CPU
+threads, 10 warmups and 100 samples per variant. Use `--help` for overrides,
+including `--ef-search 16 50 100` and `--queries queries.npy` for externally
+prepared finite nonzero float32 `[query-count, bank_dimension]` queries.
+
+Setup, compilation and warmups are excluded; device calls synchronize before
+timing stops and variant order is rotated/reversed. Fresh output directories
+contain `result.json`, `samples.csv` and `summary.csv`, including mean/p50/p95,
+fingerprints and correctness checks. The prototype also saves its build log and
+library. Keep generated artifacts under ignored `runs/`.
+
+Search agreement measures exact vector neighbors, not semantic relevance.
+The prototype uses Python CPU FAISS in both conditions: it is not the production
+all-C++ bridge. Its search-excluded interval retains boundary/packing work;
+D2H/H2D subintervals use CPU-clock enqueue-and-wait timings, not CUDA events or
+PCIe occupancy. These commands do not compute a model denominator or a `<5%`
+qualification, and new measurements need not reproduce historical report values.
+
 ### Latency
 
-Standalone search-effort and transport comparisons are documented in
-[benchmarks](benchmarks/README.md). They do not run training or replace the
-complete-model latency measurement below.
+Complete-model latency is measured separately from the infrastructure controls.
 
 Run in Linux CUDA/JAX with recorded inputs, the native library and MORK available,
 without competing GPU workloads. Defaults are 100 paired samples, 10 batches
