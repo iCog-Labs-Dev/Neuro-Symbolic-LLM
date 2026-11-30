@@ -50,28 +50,10 @@ from benchmark.benchmark import (
 )
 from benchmark.summary import report_manifest
 from benchmark.visualization import generate_visualizations
-from metrics.adapter_audits import (
-    measure_adapter_ablations,
-    measure_cross_adapter_curvature,
-)
 from metrics.performance import (
     calibration_stats,
     ece_from_stats,
     expected_calibration_error,
-)
-from metrics.research_audits import (
-    ablation_fidelity,
-    accuracy_forgetting,
-    calibration_error,
-    classification_metrics,
-    curvature_coupling,
-    evaluate_audits,
-    factor_organization,
-    fingerprint_separability,
-    fingerprint_stability,
-    functional_commutator,
-    off_support_leakage,
-    squared_error,
 )
 
 
@@ -284,6 +266,7 @@ def test_a4_command_uses_only_stage_a4_flags(tmp_path: Path) -> None:
         seeds=[0],
         methods=["a4"],
         k_values=[1],
+        rank_values=[16],
         a4_inputs=inputs,
     )[0]
     spec = replace(spec, a4_warm_start=str(tmp_path / "a3.npz"))
@@ -346,6 +329,7 @@ def test_runtime_a4_command_and_result(tmp_path):
         seeds=[8],
         methods=["a4"],
         k_values=[1],
+        rank_values=[16],
         epochs=2,
         a4_inputs={**bank, "a4_data_mode": "runtime", "a4_retrieval_backend": "tcp"},
     )
@@ -686,6 +670,83 @@ def test_real_default_configs_materialize(tmp_path: Path) -> None:
         assert "domains" not in config
         assert config["adapter"]["rank"] == 4
         assert config["training"]["epochs"] == 1
+        stage = yaml.safe_load(Path(spec.config).read_text(encoding="utf-8"))
+        shared = yaml.safe_load(
+            (runner.ROOT / "configs/training.yaml").read_text(encoding="utf-8")
+        )
+        assert config["training"]["learning_rate"] == stage["training"]["learning_rate"]
+        assert (
+            config["training"]["reset_optimizer"]
+            == shared["training"]["reset_optimizer"]
+        )
+        assert config["training"]["model"] == shared["model"]["name"]
+        assert config["training"]["seq_len"] == shared["model"]["seq_len"]
+        assert (
+            config["training"]["eval_batches"]
+            == shared["evaluation"]["validation_batches"]
+        )
+
+
+def test_default_rank_sweep_and_runtime_manifest_path(tmp_path):
+    manifest = make_manifest(
+        tmp_path, seeds=[0], methods=["a1", "a2", "a3"], k_values=[2, 4, 8]
+    )
+    assert runner.DEFAULT_RANKS == (4, 8, 16)
+    assert manifest["rank_values"] == [4, 8, 16]
+    assert len(manifest["runs"]) == 15
+    assert manifest["runtime_config"] == str(DEFAULT_RUNTIME_CONFIG.resolve())
+    assert {row["rank"] for row in manifest["runs"]} == {4, 8, 16}
+    source = yaml.safe_load(DEFAULT_RUNTIME_CONFIG.read_text(encoding="utf-8"))
+    for row in manifest["runs"]:
+        runtime = yaml.safe_load(
+            Path(row["materialized_runtime_config"]).read_text(encoding="utf-8")
+        )
+        assert runtime["datasets"] == source["datasets"]
+        assert runtime["evaluation"] == source["evaluation"]
+        assert runtime["runtime"]["max_tasks"] == source["runtime"]["max_tasks"]
+    with pytest.raises(ValueError, match="positive integers"):
+        expand_specs(tmp_path, seeds=[0], methods=["a1"], k_values=[2], rank_values=[])
+
+
+def test_materialized_config_snapshots_shared_defaults_with_stage_precedence(
+    tmp_path, monkeypatch
+):
+    (tmp_path / "configs").mkdir()
+    (tmp_path / "configs/training.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "model": {
+                    "name": "custom-model",
+                    "seq_len": 64,
+                    "batch_size": 2,
+                    "rank": 32,
+                },
+                "training": {
+                    "epochs": 7,
+                    "reset_optimizer": True,
+                    "learning_rate": 0.9,
+                },
+                "evaluation": {"validation_batches": 3, "test_batches": 5},
+            }
+        )
+    )
+    stage = tmp_path / "stage.yaml"
+    stage.write_text(
+        yaml.safe_dump({"training": {"learning_rate": 0.025, "batch_size": 4}})
+    )
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    config = runner._load_stage_config(stage)
+    assert config["training"] == {
+        "model": "custom-model",
+        "seq_len": 64,
+        "batch_size": 4,
+        "epochs": 7,
+        "reset_optimizer": True,
+        "learning_rate": 0.025,
+        "eval_batches": 3,
+        "test_batches": 5,
+    }
+    assert config["adapter"]["rank"] == 32
 
 
 def test_runtime_source_override_ignores_yaml_default(
@@ -1114,105 +1175,6 @@ def test_completion_validation_rejects_mutation(tmp_path: Path) -> None:
     assert "hash mismatch" in str(reason)
 
 
-def test_factor_fracture_and_overlap_match_paper_examples():
-    pytest.importorskip("metrics.a4.representation")
-    result = factor_organization([[1, 0, 0, 0], [1, 1, 1, 1], [0, 1, 0, 0]])
-    assert result["fracture"] == pytest.approx([0.25, 1.0, 0.25])
-    assert result["overlap"][0][2] == 0
-    partial = factor_organization([[0, 0], [1, 0]])
-    assert partial["fracture"] == [None, 0.5]
-    assert partial["zero_effect_factor_indices"] == [0]
-    assert partial["mean_overlap"] is None
-    with pytest.raises(ValueError, match="nonnegative"):
-        factor_organization([[-1, 2]])
-
-
-def test_factor_organization_reuses_shared_metrics(monkeypatch):
-    contributions = [[1, 0], [0, 0]]
-    shared = {
-        "fracture": [0.5, None],
-        "valid_factor_indices": [0],
-        "zero_effect_factor_indices": [1],
-        "overlap_matrix": [[1.0]],
-        "mean_off_diagonal_overlap": None,
-    }
-    calls = []
-
-    def shared_factor_organization(values):
-        calls.append(values)
-        return shared
-
-    def load_module(name):
-        assert name == "metrics.a4.representation"
-        return SimpleNamespace(factor_organization=shared_factor_organization)
-
-    monkeypatch.setattr("metrics.research_audits.import_module", load_module)
-    result = factor_organization(contributions)
-    assert calls == [contributions]
-    assert result["mean_fracture"] == 0.5
-    assert result["overlap"] == [[1.0]]
-    assert result["zero_effect_factor_indices"] == [1]
-
-
-def test_factor_organization_unavailable_does_not_block_other_audits(monkeypatch):
-    def missing_module(name):
-        raise ModuleNotFoundError("missing shared metrics", name="metrics.a4")
-
-    monkeypatch.setattr("metrics.research_audits.import_module", missing_module)
-    result = evaluate_audits(
-        {
-            "schema": "a1-a3-research-audit/v1",
-            "factor_importance": [[1, 0]],
-            "mixed_hessian": [[2]],
-        }
-    )
-    assert result["factor_organization"]["status"] == "unavailable"
-    assert result["factor_organization"]["mean_fracture"] is None
-    assert result["mixed_curvature"] == 2
-
-
-def test_audit_formulas_and_missing_information():
-    assert curvature_coupling([[2]]) == 2
-    assert (
-        evaluate_audits(
-            {
-                "schema": "a1-a3-research-audit/v1",
-                "cross_support_hessians": [[[1]], [[2]]],
-            }
-        )["cross_support_coupling"]
-        == 2
-    )
-    assert off_support_leakage(
-        [0.4, 0.5, 0.1, 0], [True, True, False, False]
-    ) == pytest.approx(0.1)
-    assert off_support_leakage([0, 0], [True, False]) is None
-    assert fingerprint_separability(
-        [[0], [2], [8], [10]], ["a", "a", "b", "b"]
-    ) == pytest.approx(16)
-    assert squared_error([[1, 0]], [[0, 0]], "naturality") == 1
-    assert functional_commutator([[3, 4]], [[0, 0]]) == 5
-    assert fingerprint_stability([[1, 2], [3, 4]], [[2, 4], [6, 8]]) == pytest.approx(1)
-    assert fingerprint_stability([[1, 1]], [[2, 2]]) is None
-    assert ablation_fidelity([0.2, 0.05, 0.3], [0.18, 0.06, 0.09])[
-        "mae"
-    ] == pytest.approx(0.08)
-    with pytest.raises(ValueError):
-        off_support_leakage([1, 2], [True])
-
-
-def test_task_scores_and_accuracy_forgetting_are_distinct_from_token_accuracy():
-    assert accuracy_forgetting(
-        [[0.90, None, None], [0.82, 0.88, None], [0.75, 0.80, 0.91]]
-    )["final"] == pytest.approx(0.115)
-    result = classification_metrics([0, 1, 1], [0, 1, 0])
-    assert result["accuracy"] == pytest.approx(2 / 3)
-    assert result["macro_f1"] == pytest.approx(2 / 3)
-    assert classification_metrics([[1, 0], [0, 1]], [[1, 1], [0, 1]], multilabel=True)[
-        "micro_f1"
-    ] == pytest.approx(0.8)
-    assert calibration_error([0.9, 0.9], [1, 0]) == pytest.approx(0.4)
-
-
 def test_k_selection_uses_shared_seed_and_fingerprint():
     rows = []
     for k, seed, data, loss in [
@@ -1241,10 +1203,6 @@ def test_k_selection_uses_shared_seed_and_fingerprint():
 
 def test_symbolic_audit_inputs_are_ignored(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("benchmark.benchmark._load_deployed_metrics", lambda *args: {})
-    monkeypatch.setattr(
-        "metrics.research_audits.factor_organization",
-        lambda values: {"mean_fracture": 0.5},
-    )
     checkpoint = tmp_path / "outputs" / "run" / "params" / "task_0_x.npz"
     checkpoint.parent.mkdir(parents=True)
     checkpoint.write_bytes(b"checkpoint")
@@ -1527,6 +1485,42 @@ def test_effect_magnitudes_are_not_prediction_fidelity():
         assert metric_values_for_record(record, key, 16) == []
 
 
+def test_compressibility_table_separates_conditions_and_deduplicates_sweeps():
+    from benchmark.summary import _compressibility_tables
+
+    records = []
+    for seed, small in ((0, 1.1), (1, 1.3)):
+        for rank in (4, 8, 16):
+            records.append(
+                {
+                    "method": "a3",
+                    "k": 2,
+                    "seed": seed,
+                    "rank": rank,
+                    "protocol": "sequential",
+                    "task_order": ["task_a"],
+                    "runtime_data_sha256": f"data-{seed}",
+                    "residual_compressibility": {"4": small, "8": 0.9, "16": 1.0},
+                }
+            )
+    records.append(
+        {
+            **records[0],
+            "k": 8,
+            "residual_compressibility": {"4": -2.955, "8": 0.194, "16": 1.0},
+        }
+    )
+    records.append({**records[0], "protocol": "joint"})
+    records.append({**records[0], "status": "invalid", "k": 99})
+    content = "\n".join(_compressibility_tables(records))
+    assert "| Method/configuration | Rank 4 | Rank 8 | Rank 16 reference |" in content
+    assert "| A3, K=2 | 1.200 (n=2) | 0.900 (n=2) | 1.000 (n=2) |" in content
+    assert "| A3, K=8 | -2.955 (n=1) | 0.194 (n=1) | 1.000 (n=1) |" in content
+    assert content.count("| Method/configuration |") == 2
+    assert "K=99" not in content
+    assert "N/A" in "\n".join(_compressibility_tables([]))
+
+
 def test_reevaluation_replaces_old_metric_catalog_without_editing_manifest(tmp_path):
     path = tmp_path / "manifest.json"
     _write_json(path, {"runs": [], "measured_metrics": ["invariant_redundancy"]})
@@ -1572,62 +1566,6 @@ def test_empty_artifacts_generate_explicit_na_figures(tmp_path):
         assert "Figures are stored separately" in report
         assert "![" not in report
     assert "<img" not in (reports / "index.html").read_text()
-
-
-def _audit_parameters():
-    return {
-        "layer_1": {"A": jnp.ones(2), "B": jnp.array([1.0, 2.0])},
-        "layer_2": {"A": jnp.ones(2), "B": jnp.array([3.0, 4.0])},
-    }
-
-
-def test_ablations_record_signed_effects_without_mutating_checkpoint():
-    params = _audit_parameters()
-    audit = measure_adapter_ablations(
-        {
-            "helpful": lambda p: 10 - p["layer_1"]["B"].sum(),
-            "harmful": lambda p: p["layer_2"]["B"].sum(),
-        },
-        params,
-    )
-    assert audit["effects"] == {
-        "layer_1": {"helpful": 3.0, "harmful": 0.0},
-        "layer_2": {"helpful": 0.0, "harmful": -7.0},
-    }
-    assert audit["mean_loss_increase"] == -1
-    assert audit["fingerprint_rms"] == pytest.approx(np.sqrt(58 / 4))
-    np.testing.assert_array_equal(params["layer_1"]["B"], [1, 2])
-    np.testing.assert_array_equal(params["layer_2"]["B"], [3, 4])
-
-
-def test_cross_adapter_norm_covers_both_factors_and_excludes_diagonal_blocks():
-    def loss(p):
-        a, b = p["layer_1"], p["layer_2"]
-        return (
-            3 * jnp.vdot(a["A"], b["B"])
-            + 2 * jnp.vdot(a["B"], b["A"])
-            + 100 * jnp.vdot(a["A"], a["B"])
-        )
-
-    audit = measure_cross_adapter_curvature(loss, _audit_parameters(), samples=3)
-    assert audit["value"] == pytest.approx(np.sqrt(26), rel=0.002)
-    assert list(audit["pairs"]) == ["layer_1:layer_2"]
-    independent = measure_cross_adapter_curvature(
-        lambda p: sum(jnp.sum(block["B"] ** 2) for block in p.values()),
-        _audit_parameters(),
-    )
-    assert independent["value"] == 0
-
-
-def test_audits_reject_undefined_or_nonfinite_measurements():
-    with pytest.raises(ValueError, match="at least two"):
-        measure_cross_adapter_curvature(
-            lambda p: 0, {"layer_1": _audit_parameters()["layer_1"]}
-        )
-    with pytest.raises(ValueError, match="positive integer"):
-        measure_cross_adapter_curvature(lambda p: 0, _audit_parameters(), samples=0)
-    with pytest.raises(ValueError, match="non-finite"):
-        measure_adapter_ablations({"bad": lambda p: float("nan")}, _audit_parameters())
 
 
 def test_quadratic_gate_predictor_and_true_ablations_are_independent():
@@ -1884,7 +1822,12 @@ def test_realized_identity_and_resume(tmp_path, monkeypatch, source):
     )
     output = tmp_path / "runs"
     runner.make_manifest(
-        output, seeds=[0], methods=["a1"], k_values=[1], runtime_source=source
+        output,
+        seeds=[0],
+        methods=["a1"],
+        k_values=[1],
+        rank_values=[16],
+        runtime_source=source,
     )
     calls = []
 
@@ -1937,6 +1880,8 @@ def test_default_cli_runs_plan_train_eval(tmp_path, monkeypatch):
     calls = []
 
     def plan(*args, **kwargs):
+        assert tuple(kwargs["rank_values"]) == (4, 8, 16)
+        assert kwargs["methods"] == ["a1", "a2", "a3", "a4"]
         calls.append("plan")
         return {"runs": []}
 
