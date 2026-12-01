@@ -364,7 +364,7 @@ def test_runtime_a4_command_and_result(tmp_path):
     assert record["mean_forgetting"] is None
 
 
-@pytest.mark.parametrize("mode", ["aligned", "runtime"])
+@pytest.mark.parametrize("mode", ["aligned", "runtime", "sequential-aligned"])
 def test_a4_follows_fresh_a3_runs_and_resumes_per_seed(tmp_path, monkeypatch, mode):
     from experiments import run_stage_a3
     from experiments.run_stage_a4 import _apply_training_overrides, parse_args
@@ -376,7 +376,7 @@ def test_a4_follows_fresh_a3_runs_and_resumes_per_seed(tmp_path, monkeypatch, mo
     )
     inputs = {"a4_retrieval_backend": "tcp", "a4_data_mode": mode}
     fields = runner.A4_BANK_FIELDS + (
-        runner.A4_ALIGNED_FIELDS if mode == "aligned" else ()
+        runner.A4_ALIGNED_FIELDS if mode in {"aligned", "sequential-aligned"} else ()
     )
     for field in fields:
         path = tmp_path / field
@@ -499,7 +499,11 @@ def test_a4_follows_fresh_a3_runs_and_resumes_per_seed(tmp_path, monkeypatch, mo
         else:
             checkpoints = folder / "checkpoints"
             checkpoints.mkdir(parents=True)
-            meta = {"runtime_data": {"task_order": order}}
+            meta = (
+                {"runtime_data": {"task_order": order}}
+                if mode == "runtime"
+                else {"runtime_data": None, "task_order": order}
+            )
             args = parse_args(flags)
             effective = _apply_training_overrides(load_config(config), args)
             checkpoint = a3_checkpoints[effective.training.seed]
@@ -520,12 +524,16 @@ def test_a4_follows_fresh_a3_runs_and_resumes_per_seed(tmp_path, monkeypatch, mo
                 residual_config_sha256=sha256_file(effective.residual_config),
             )
             result = {
-                "mode": (
-                    "standalone_aligned" if mode == "aligned" else "runtime_sequential"
-                ),
+                "mode": {
+                    "aligned": "standalone_aligned",
+                    "runtime": "runtime_sequential",
+                    "sequential-aligned": "sequential_aligned",
+                }[mode],
                 "seed": effective.training.seed,
                 "a3_pairing": pair,
-                "task_order": order if mode == "runtime" else [],
+                "task_order": (
+                    order if mode in {"runtime", "sequential-aligned"} else []
+                ),
                 "checkpoints": ["checkpoints/a4-final.npz"],
             }
         _write_json(folder / "meta.json", meta)
@@ -539,7 +547,8 @@ def test_a4_follows_fresh_a3_runs_and_resumes_per_seed(tmp_path, monkeypatch, mo
     assert calls == ["run_stage_a3", "run_stage_a3", "run_stage_a4", "run_stage_a4"]
     assert all(row["status"] == "complete" for row in a4_rows)
     assert all(
-        row["task_order"] == (["first", "second"] if mode == "runtime" else [])
+        row["task_order"]
+        == (["first", "second"] if mode in {"runtime", "sequential-aligned"} else [])
         for row in a4_rows
     )
     assert a4_rows[0]["a4_warm_start_sha256"] != a4_rows[1]["a4_warm_start_sha256"]
@@ -1671,9 +1680,8 @@ def test_checkpoint_evaluation_respects_loader_test_keys(
             return hidden @ block["A"]
 
         def modify_fn(self, params):
-            return (
-                lambda hidden, layer: hidden
-                + self.encode(params["layer_0"], hidden) @ params["layer_0"]["B"]
+            return lambda hidden, layer: (
+                hidden + self.encode(params["layer_0"], hidden) @ params["layer_0"]["B"]
             )
 
     ids = jnp.array([[0, 1, 0], [1, 0, 1]])
@@ -1926,3 +1934,484 @@ def test_generated_reports_excluded_from_tracked_fingerprint(tmp_path):
     assert runner.source_fingerprint(tmp_path) == before
     (reports / "extra.json").write_text(json.dumps({}))
     assert runner.source_fingerprint(tmp_path) == before
+
+
+def test_sequential_aligned_a4_metrics_and_reporting(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    reports = tmp_path / "reports"
+    run_dir = runs / "a4-seq-aligned" / "attempt-0001"
+    run_dir.mkdir(parents=True)
+    cfg = tmp_path / "a4_config.yaml"
+    cfg.write_text(yaml.safe_dump({"training": {"seed": 0}}), encoding="utf-8")
+
+    # Emit the exact results.json and metrics.jsonl schema written by a4/training.py
+    results = {
+        "stage": "A4",
+        "mode": "sequential_aligned",
+        "seed": 0,
+        "task_order": ["task_1", "task_2"],
+        "validation_scope": "fixed_held_out_groups",
+        "updates": 12,
+        "initial": {
+            "group_1": {"loss": 4.0, "ppl": math.exp(4.0)},
+            "group_2": {"loss": 4.2, "ppl": math.exp(4.2)},
+        },
+        "after_task": [
+            {
+                "group_1": {"loss": 3.0, "ppl": math.exp(3.0), "tokens": 64},
+                "group_2": {"loss": 3.8, "ppl": math.exp(3.8), "tokens": 64},
+            },
+            {
+                "group_1": {"loss": 3.2, "ppl": math.exp(3.2), "tokens": 64},
+                "group_2": {"loss": 2.6, "ppl": math.exp(2.6), "tokens": 64},
+            },
+        ],
+        "test": {
+            "group_1": {"loss": 3.3, "ppl": math.exp(3.3)},
+            "group_2": {"loss": 2.7, "ppl": math.exp(2.7)},
+        },
+        "loss_matrix": [[3.0, 3.8], [3.2, 2.6]],
+        "perplexity_matrix": [
+            [math.exp(3.0), math.exp(3.8)],
+            [math.exp(3.2), math.exp(2.6)],
+        ],
+        "mean_seen_loss": [3.0, 2.9],
+        "mean_forgetting": [None, 0.2],
+        "backward_transfer_ce": -0.2,
+        "task_metrics": {
+            "task_1": {
+                "updates": 6,
+                "examples_processed": 48,
+                "optimizer_reset": False,
+                "mean_per_update": {
+                    "task": 3.1,
+                    "key": 0.42,
+                    "value": 0.18,
+                    "total": 3.7,
+                    "gradient_norm": 1.2,
+                },
+            },
+            "task_2": {
+                "updates": 6,
+                "examples_processed": 48,
+                "optimizer_reset": True,
+                "mean_per_update": {
+                    "task": 2.7,
+                    "key": 0.24,
+                    "value": 0.12,
+                    "total": 3.06,
+                    "gradient_norm": 0.8,
+                },
+            },
+        },
+        "frozen": {"params_unchanged": True},
+    }
+    _write_json(run_dir / "results.json", results)
+    _write_json(
+        run_dir / "meta.json",
+        {"stage": "A4", "task_order": ["task_1", "task_2"]},
+    )
+    events = [
+        {
+            "event": "train",
+            "domain": "task_1",
+            "step": 2,
+            "gradient_norm": 1.5,
+            "W_sym_grad_norm": 0.9,
+            "b_sym_grad_norm": 0.2,
+            "U_out_grad_norm": 0.6,
+            "V_pred_grad_norm": 0.4,
+        },
+        {
+            "event": "train",
+            "domain": "task_2",
+            "step": 4,
+            "gradient_norm": 0.5,
+            "W_sym_grad_norm": 0.3,
+            "b_sym_grad_norm": 0.1,
+            "U_out_grad_norm": 0.2,
+            "V_pred_grad_norm": 0.2,
+        },
+    ]
+    (run_dir / "metrics.jsonl").write_text(
+        "\n".join(json.dumps(item) for item in events) + "\n",
+        encoding="utf-8",
+    )
+    _write_json(
+        run_dir / "evaluation" / "retrieval" / "result.json",
+        {
+            "contract_version": "a4-retrieval-evaluation-v1",
+            "reports": [
+                {
+                    "layers": [
+                        {
+                            "scores": [
+                                {
+                                    "top_k": k,
+                                    "positive_only": {
+                                        "macro_precision": 0.7,
+                                        "macro_recall": 0.6,
+                                        "micro_precision": 0.75,
+                                        "micro_recall": 0.65,
+                                        "hit_rate": 0.9,
+                                        "mean_reciprocal_rank": 0.85,
+                                    },
+                                }
+                                for k in (1, 4, 8, 16)
+                            ]
+                        }
+                    ]
+                }
+            ],
+        },
+    )
+    _write_json(
+        run_dir / "evaluation" / "latency" / "result.json",
+        {
+            "contract_version": "a4-latency-v1",
+            "reports": [
+                {
+                    "step_mean_ms": 12.0,
+                    "cpu_index_mean_ms": 2.5,
+                    "communication_mean_ms": 1.1,
+                    "full_round_trip_p95_ms": 15.0,
+                    "communication_p95_ms": 1.8,
+                    "cuda_transfers": {"transfer_only_mean_ms": 0.4},
+                }
+            ],
+        },
+    )
+    _write_json(
+        runs / "manifest.json",
+        {
+            "schema": 1,
+            "runtime_source": "stories",
+            "runs": [
+                {
+                    "run_id": "a4-seq-aligned",
+                    "planned_run_id": "a4-seq-aligned",
+                    "method": "a4",
+                    "seed": 0,
+                    "rank": 16,
+                    "protocol": "sequential",
+                    "a4_data_mode": "sequential-aligned",
+                    "a4_arm": "full",
+                    "config": str(cfg),
+                    "materialized_config": str(cfg),
+                    "run_dir": str(run_dir),
+                    "results": str(run_dir / "results.json"),
+                    "run_wall_time_s": 42.5,
+                    "status": "complete",
+                },
+                {
+                    "run_id": "a4-seq-aborted",
+                    "planned_run_id": "a4-seq-aborted",
+                    "method": "a4",
+                    "seed": 1,
+                    "rank": 16,
+                    "protocol": "sequential",
+                    "a4_data_mode": "sequential-aligned",
+                    "a4_arm": "full",
+                    "config": str(cfg),
+                    "status": "failed",
+                    "results": "",
+                },
+            ],
+        },
+    )
+
+    evaluation = evaluate_manifest(runs)
+    assert evaluation["completed_runs"] == 1
+    assert evaluation["failed_runs"] == 1
+    assert evaluation["failed_runs_by_method"] == {"a4": 1}
+    rec = evaluation["records"][0]
+    assert rec["protocol"] == "sequential"
+    assert rec["a4_mode"] == "sequential_aligned"
+    assert rec["a4_data_mode"] == "sequential-aligned"
+    assert rec["mean_seen_loss"] == pytest.approx(2.9)
+    assert rec["mean_forgetting"] == pytest.approx(0.2)
+    assert rec["run_wall_time_s"] == pytest.approx(42.5)
+    assert rec["nonfinite_updates"] == 0
+
+    report_path = report_manifest(runs, report_dir=reports)
+    general_md = report_path.read_text(encoding="utf-8")
+    assert "Failed runs in manifest: 1" in general_md
+    assert "A4 sequential-aligned full r16" in general_md
+
+    a4_md = (reports / "stage_A" / "A4" / "a4_result_and_visualization.md").read_text(
+        encoding="utf-8"
+    )
+    assert "Mean seen loss is 2.9." in a4_md
+    assert "Backward transfer in CE is -0.2." in a4_md
+    assert "1 failed A4 runs" in a4_md
+    assert "| Key loss (task_1) | 0.42 (n=1) |" in a4_md
+    assert "| Value loss (task_2) | 0.12 (n=1) |" in a4_md
+    assert "| Key loss (mean) | 0.33 (n=1) |" in a4_md
+    assert "| Value loss (mean) | 0.15 (n=1) |" in a4_md
+    assert "| Gradient norm mean | 1 (n=1) |" in a4_md
+    assert "| Gradient norm max | 1.5 (n=1) |" in a4_md
+    assert "| W_sym_grad_norm mean | 0.6 (n=1) |" in a4_md
+    assert "| V_pred_grad_norm max | 0.4 (n=1) |" in a4_md
+    assert "| Retrieval hit rate @8 | 0.9 (n=1) |" in a4_md
+    assert "| Retrieval MRR @8 | 0.85 (n=1) |" in a4_md
+    assert (
+        "| Run wall time (s; includes evaluation and checkpointing) | 42.5 (n=1) |"
+        in a4_md
+    )
+    assert "| Training step mean (ms) | N/A (" in a4_md
+    assert (
+        "| Non-finite updates (completed run; trainer aborts on first non-finite) | 0 |"
+        in a4_md
+    )
+
+
+def test_runtime_sequential_a4_reports_explicit_na_reasons(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    reports = tmp_path / "reports"
+    run_dir = runs / "a4-runtime" / "attempt-0001"
+    run_dir.mkdir(parents=True)
+    cfg = tmp_path / "a4_runtime_cfg.yaml"
+    cfg.write_text(yaml.safe_dump({"training": {"seed": 0}}), encoding="utf-8")
+    _write_json(
+        run_dir / "results.json",
+        {
+            "stage": "A4",
+            "mode": "runtime_sequential",
+            "seed": 0,
+            "task_order": ["stories_1"],
+            "validation_scope": "shared",
+            "updates": 4,
+            "initial": {"shared_validation": {"loss": 3.0, "ppl": math.exp(3.0)}},
+            "after_task": [
+                {"shared_validation": {"loss": 2.8, "ppl": math.exp(2.8), "tokens": 64}}
+            ],
+            "test": {"rocstories": {"loss": 2.9, "ppl": math.exp(2.9)}},
+        },
+    )
+    _write_json(
+        run_dir / "meta.json",
+        {"stage": "A4", "runtime_data": {"task_order": ["stories_1"]}},
+    )
+    _write_json(
+        runs / "manifest.json",
+        {
+            "schema": 1,
+            "runtime_source": "stories",
+            "runs": [
+                {
+                    "run_id": "a4-runtime",
+                    "planned_run_id": "a4-runtime",
+                    "method": "a4",
+                    "seed": 0,
+                    "rank": 16,
+                    "protocol": "sequential",
+                    "a4_data_mode": "runtime",
+                    "a4_arm": "ce_only",
+                    "config": str(cfg),
+                    "materialized_config": str(cfg),
+                    "run_dir": str(run_dir),
+                    "results": str(run_dir / "results.json"),
+                    "status": "complete",
+                }
+            ],
+        },
+    )
+
+    evaluate_manifest(runs)
+    report_path = report_manifest(runs, report_dir=reports)
+    general_md = report_path.read_text(encoding="utf-8")
+    for missing_label in (
+        "Step mean (ms):",
+        "CPU index mean (ms):",
+        "GPU↔CPU copy mean (ms):",
+        "Mean seen loss:",
+        "Key loss:",
+        "Value loss:",
+    ):
+        assert missing_label in general_md
+
+    a4_md = (reports / "stage_A" / "A4" / "a4_result_and_visualization.md").read_text(
+        encoding="utf-8"
+    )
+    assert "Mean seen loss is N/A (" in a4_md
+    assert "| Key loss (mean) | N/A (" in a4_md
+    assert "| Value loss (mean) | N/A (" in a4_md
+
+
+def test_sequential_aligned_a4_train_manifest_and_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        runner, "source_fingerprint", lambda _root: {"source_sha256": "src"}
+    )
+    a4_inputs: dict[str, Any] = {
+        "a4_data_mode": "sequential-aligned",
+        "a4_retrieval_backend": "tcp",
+    }
+    for field in (
+        *runner.A4_BANK_FIELDS,
+        *runner.A4_ALIGNED_FIELDS,
+        "a4_task_eval_sources",
+    ):
+        path = tmp_path / field
+        path.write_text(field, encoding="utf-8")
+        a4_inputs[field] = str(path)
+
+    a3_dir = tmp_path / "a3_run" / "attempt-0001"
+    (a3_dir / "checkpoints").mkdir(parents=True)
+    a3_ckpt = a3_dir / "checkpoints" / "a3hybrid_final.npz"
+    a3_ckpt.write_bytes(b"a3-ckpt")
+    a3_cfg = a3_dir / "config.yaml"
+    a3_cfg.write_text(yaml.safe_dump({"training": {"seed": 0}}), encoding="utf-8")
+
+    output = tmp_path / "bench"
+    manifest = make_manifest(
+        output,
+        seeds=[0],
+        methods=["a4"],
+        k_values=[1],
+        rank_values=[16],
+        epochs=2,
+        a4_inputs=a4_inputs,
+    )
+    planned = manifest["runs"][0]
+    assert planned["protocol"] == "sequential"
+    assert planned["a4_data_mode"] == "sequential-aligned"
+    assert (
+        Path(planned["a4_task_eval_sources"])
+        == Path(a4_inputs["a4_task_eval_sources"]).resolve()
+    )
+
+    pair = {
+        "run_id": "a3-seed0",
+        "checkpoint": str(a3_ckpt),
+        "task_order": ["t1", "t2"],
+    }
+    monkeypatch.setattr(runner, "_resolve_a4_warm_start", lambda _m, _r: pair)
+
+    calls: list[list[str]] = []
+
+    def fake_run(command: list[str], **_kwargs: Any) -> SimpleNamespace:
+        calls.append(command)
+        assert command[command.index("--data-mode") + 1] == "sequential-aligned"
+        assert (
+            Path(command[command.index("--task-eval-sources") + 1])
+            == Path(a4_inputs["a4_task_eval_sources"]).resolve()
+        )
+        folder = (
+            Path(command[command.index("--output-dir") + 1])
+            / command[command.index("--run-name") + 1]
+        )
+        config_path = Path(command[command.index("--config") + 1])
+        (folder / "checkpoints").mkdir(parents=True)
+        (folder / "checkpoints" / "a4-final.npz").touch()
+        (folder / "config.yaml").write_bytes(config_path.read_bytes())
+        _write_json(
+            folder / "meta.json",
+            {
+                "stage": "A4",
+                "seed": 0,
+                "rank": 16,
+                "a3_pairing": pair,
+                "runtime_data": None,
+                "task_order": ["t1", "t2"],
+                "warm_start_sha256": sha256_file(a3_ckpt),
+                "residual_config_sha256": sha256_file(a3_cfg),
+            },
+        )
+        _write_json(
+            folder / "results.json",
+            {
+                "stage": "A4",
+                "mode": "sequential_aligned",
+                "seed": 0,
+                "a3_pairing": pair,
+                "task_order": ["t1", "t2"],
+                "checkpoints": ["checkpoints/a4-final.npz"],
+                "validation_scope": "fixed_held_out_groups",
+                "task_epochs": {"t1": 2, "t2": 2},
+            },
+        )
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    runner.train_manifest(output)
+    assert len(calls) == 1
+    completed = runner._read_json(output / "manifest.json")["runs"][0]
+    assert completed["status"] == "complete"
+    assert completed["task_order"] == ["t1", "t2"]
+    assert completed["run_wall_time_s"] >= 0.0
+
+    # Resume should reuse the verified completed attempt without re-running subprocess.
+    runner.train_manifest(output)
+    assert len(calls) == 1
+
+
+def test_summary_outputs_mean_step_time_and_training_step_mean_ms(
+    tmp_path: Path,
+) -> None:
+    runs = tmp_path / "runs"
+    reports = tmp_path / "reports"
+    _write_json(runs / "manifest.json", {"runtime_source": "stories"})
+    _write_json(
+        runs / "evaluation.json",
+        {
+            "records": [
+                {
+                    "run_id": "a1-seed0",
+                    "method": "a1",
+                    "seed": 0,
+                    "rank": 16,
+                    "k": None,
+                    "mean_step_time": 0.45,
+                    "run_wall_time_s": 12.0,
+                    "deployed_evaluation": {"domains": {}},
+                },
+                {
+                    "run_id": "a4-aligned",
+                    "method": "a4",
+                    "seed": 0,
+                    "rank": 16,
+                    "k": None,
+                    "protocol": "a4",
+                    "a4_mode": "standalone_aligned",
+                    "a4_data_mode": "aligned",
+                    "a4_arm": "full",
+                    "mean_step_time": 14.25,
+                    "run_wall_time_s": 30.0,
+                    "nonfinite_updates": 0,
+                    "deployed_evaluation": {
+                        "domains": {},
+                        "a4": {
+                            "training_step_mean_ms": 14.25,
+                            "symbolic": {},
+                            "symbolic_detail": {},
+                            "detail_reasons": {},
+                        },
+                    },
+                },
+            ]
+        },
+    )
+    report_path = report_manifest(runs, report_dir=reports)
+    report_md = report_path.read_text(encoding="utf-8")
+    assert "## Training step time" in report_md
+    assert (
+        "| a1-seed0 | A1 | 0 | 16 | None | 0.45 (n=1) | s | 12 (n=1) | None |"
+        in report_md
+    )
+    assert (
+        "| a4-aligned | A4 | 0 | 16 | None | 14.25 (n=1) | ms | 30 (n=1) | None |"
+        in report_md
+    )
+
+    a4_md = (reports / "stage_A" / "A4" / "a4_result_and_visualization.md").read_text(
+        encoding="utf-8"
+    )
+    assert "| Training step mean (ms) | 14.25 (n=1) |" in a4_md
+
+    metrics_payload = runner._read_json(reports / "metrics.json")
+    assert metrics_payload["runs"][0]["mean_step_time"] == pytest.approx(0.45)
+    assert metrics_payload["runs"][1]["mean_step_time"] == pytest.approx(14.25)
+    assert metrics_payload["runs"][1]["training_step_mean_ms"] == pytest.approx(14.25)
+    assert "Training step mean (ms)" not in metrics_payload["runs"][1]["na_reasons"]

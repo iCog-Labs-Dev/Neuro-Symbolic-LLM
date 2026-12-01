@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
@@ -743,6 +744,7 @@ class RunSpec:
     a4_patterns: str | None = None
     a4_embeddings: str | None = None
     a4_test_sources: str | None = None
+    a4_task_eval_sources: str | None = None
     a4_retrieval_backend: str = "native"
     a4_native_library: str | None = None
     a4_mork_url: str = "http://127.0.0.1:18000"
@@ -777,6 +779,105 @@ def _write_json(path: Path, value: Any) -> None:
     )
 
 
+def _a4_training_details(
+    run_dir: Path | None,
+    result: Mapping[str, Any],
+    run: Mapping[str, Any],
+) -> tuple[dict[str, float], dict[str, str]]:
+    """Extract A4 key/value task means, train-event grad norms, wall time, and non-finite status."""
+    detail: dict[str, float] = {}
+    reasons: dict[str, str] = {}
+    mode = result.get("mode")
+
+    task_metrics = result.get("task_metrics")
+    if isinstance(task_metrics, Mapping) and task_metrics:
+        ordered_tasks = list(result.get("task_order") or [])
+        for name in task_metrics:
+            if name not in ordered_tasks:
+                ordered_tasks.append(name)
+        key_means: list[float] = []
+        value_means: list[float] = []
+        for task_name in ordered_tasks:
+            entry = task_metrics.get(task_name)
+            per_update = (
+                entry.get("mean_per_update") if isinstance(entry, Mapping) else None
+            )
+            if not isinstance(per_update, Mapping):
+                continue
+            key_mean = _mean_finite([per_update.get("key")])
+            value_mean = _mean_finite([per_update.get("value")])
+            if key_mean is not None:
+                detail[f"Key loss ({task_name})"] = key_mean
+                key_means.append(key_mean)
+            if value_mean is not None:
+                detail[f"Value loss ({task_name})"] = value_mean
+                value_means.append(value_mean)
+        if key_means:
+            detail["Key loss (mean)"] = float(np.mean(key_means))
+        if value_means:
+            detail["Value loss (mean)"] = float(np.mean(value_means))
+    if "Key loss (mean)" not in detail or "Value loss (mean)" not in detail:
+        if mode == "runtime_sequential":
+            kv_reason = "Runtime sequential A4 trains CE-only without alignment labels or task_metrics."
+        elif mode == "standalone_aligned":
+            kv_reason = "Standalone aligned A4 does not emit sequential task_metrics."
+        else:
+            kv_reason = (
+                "Aligned task_metrics did not record finite key/value loss means."
+            )
+        if "Key loss (mean)" not in detail:
+            reasons["key_loss"] = kv_reason
+        if "Value loss (mean)" not in detail:
+            reasons["value_loss"] = kv_reason
+
+    grad_series: dict[str, list[float]] = {}
+    metrics_path = run_dir / "metrics.jsonl" if run_dir is not None else None
+    if metrics_path is not None and metrics_path.is_file():
+        for raw_line in metrics_path.read_text(
+            encoding="utf-8", errors="replace"
+        ).splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict) or event.get("event") != "train":
+                continue
+            for field, val in event.items():
+                if field == "gradient_norm" or field.endswith("_grad_norm"):
+                    numeric = _mean_finite([val])
+                    if numeric is not None:
+                        grad_series.setdefault(field, []).append(numeric)
+    if grad_series:
+        ordered_grad_fields = (
+            ["gradient_norm"] if "gradient_norm" in grad_series else []
+        ) + sorted(field for field in grad_series if field != "gradient_norm")
+        for field in ordered_grad_fields:
+            vals = grad_series[field]
+            label = "Gradient norm" if field == "gradient_norm" else field
+            detail[f"{label} mean"] = float(np.mean(vals))
+            detail[f"{label} max"] = float(np.max(vals))
+    else:
+        reasons["gradient_norms"] = (
+            "No train events with finite *_grad_norm or gradient_norm found in metrics.jsonl."
+        )
+
+    wall_time = _mean_finite([run.get("run_wall_time_s")])
+    if wall_time is not None:
+        detail["Run wall time (s; includes evaluation and checkpointing)"] = wall_time
+    else:
+        reasons["training_time"] = (
+            "Run wall time (includes evaluation and checkpointing) was not recorded."
+        )
+
+    detail["Non-finite updates (completed run; trainer aborts on first non-finite)"] = (
+        0.0
+    )
+    return detail, reasons
+
+
 def _load_deployed_metrics(
     run: dict[str, Any], result: dict[str, Any]
 ) -> dict[str, Any]:
@@ -786,15 +887,46 @@ def _load_deployed_metrics(
     in lightweight environments.
     """
     if run.get("method") == "a4":
+        mode = result.get("mode")
+        is_sequential = mode in {"runtime_sequential", "sequential_aligned"}
         history = result.get("after_task", [])
         validation = result.get("validation", history[-1] if history else {})
         test = result.get("test", {})
-        test_domains = (
-            test if result.get("mode") == "runtime_sequential" else {"a4": test}
-        )
-        symbolic, symbolic_reason, symbolic_detail = _a4_symbolic_metrics(
-            Path(run.get("run_dir", result.get("_run_dir", ""))),
-            Path(run["a4_post_eval_dir"]) if run.get("a4_post_eval_dir") else None,
+        test_domains = test if is_sequential else {"a4": test}
+        run_dir_raw = run.get("run_dir") or result.get("_run_dir") or ""
+        run_dir = Path(run_dir_raw) if run_dir_raw else None
+        symbolic: dict[str, Any] = {}
+        symbolic_reason: str | None = None
+        symbolic_detail: dict[str, Any] = {}
+        if run_dir is not None:
+            symbolic, symbolic_reason, symbolic_detail = _a4_symbolic_metrics(
+                run_dir,
+                Path(run["a4_post_eval_dir"]) if run.get("a4_post_eval_dir") else None,
+            )
+        else:
+            symbolic_reason = (
+                "No completed metrics/a4 retrieval, representation, or latency "
+                "result.json artifact was found."
+            )
+        training_detail, detail_reasons = _a4_training_details(run_dir, result, run)
+        symbolic_detail = {**symbolic_detail, **training_detail}
+        latency_keys = {
+            "a4_step_mean_ms",
+            "a4_cpu_index_mean_ms",
+            "a4_communication_mean_ms",
+            "a4_transfer_only_mean_ms",
+            "a4_full_bridge_p95_ms",
+            "a4_communication_p95_ms",
+        }
+        has_latency = any(symbolic.get(key) is not None for key in latency_keys)
+        latency_reason = (
+            None
+            if has_latency
+            else (
+                "Source-grounded diagnostics require an aligned A4 run; latency artifacts were not recorded."
+                if mode == "runtime_sequential"
+                else "Latency result.json (a4-latency-v1) was not recorded for this run."
+            )
         )
         return {
             "status": "measured",
@@ -815,9 +947,11 @@ def _load_deployed_metrics(
                 "training_step_mean_ms": result.get("training_step_mean_ms"),
                 "symbolic": symbolic,
                 "symbolic_detail": symbolic_detail,
+                "detail_reasons": detail_reasons,
+                "latency_reason": latency_reason,
                 "symbolic_reason": (
                     "Source-grounded diagnostics require an aligned A4 run."
-                    if result.get("mode") == "runtime_sequential"
+                    if mode == "runtime_sequential"
                     else symbolic_reason
                 ),
             },
@@ -1123,7 +1257,7 @@ def measure_ablation_prediction(
     ]
     if not atoms:
         raise ValueError("No residual rank channels to ablate")
-    selected = np.linspace(
+    selected: Any = np.linspace(
         0, len(atoms) - 1, min(max_components, len(atoms)), dtype=int
     )
     components = [atoms[i] for i in selected]
@@ -1233,9 +1367,9 @@ def _ablation_fidelity(predicted: Any, actual: Any) -> dict[str, float | None]:
     if p.shape != a.shape:
         raise ValueError("ablation arrays must have equal lengths")
 
-    def ranks(values: np.ndarray) -> np.ndarray:
+    def ranks(values: np.ndarray) -> Any:
         order = np.argsort(values, kind="stable")
-        result = np.empty(len(values), dtype=float)
+        result: Any = np.empty(len(values), dtype=float)
         start = 0
         while start < len(values):
             end = start + 1
@@ -1458,7 +1592,7 @@ def expand_specs(
     )
     inputs = {}
     if "a4" in methods:
-        if a4_mode not in {"aligned", "runtime"}:
+        if a4_mode not in {"aligned", "runtime", "sequential-aligned"}:
             raise ValueError(f"Unknown A4 data mode: {a4_mode}")
         if len(set(a4_arms)) != len(a4_arms) or any(
             arm not in A4_ARM_CONFIGS for arm in a4_arms
@@ -1472,17 +1606,29 @@ def expand_specs(
             raise ValueError(
                 "Runtime A4 uses runtime YAML; omit aligned source and label inputs"
             )
+        if a4_mode != "sequential-aligned" and a4_inputs.get("a4_task_eval_sources"):
+            raise ValueError(
+                "a4_task_eval_sources requires sequential-aligned A4 data mode"
+            )
         if any(not 0 <= seed < 2**32 for seed in seeds):
             raise ValueError("A4 seeds must be unsigned 32-bit integers")
         if epochs is not None and epochs < 0:
             raise ValueError("A4 epochs must be nonnegative")
-        required = A4_BANK_FIELDS + (A4_ALIGNED_FIELDS if a4_mode == "aligned" else ())
+        required = A4_BANK_FIELDS + (
+            A4_ALIGNED_FIELDS if a4_mode in {"aligned", "sequential-aligned"} else ()
+        )
         missing = [
             name
             for name in required
             if not isinstance(a4_inputs.get(name), str)
             or not Path(a4_inputs[name]).is_file()
         ]
+        if (
+            a4_mode == "sequential-aligned"
+            and (task_eval := a4_inputs.get("a4_task_eval_sources")) is not None
+            and (not isinstance(task_eval, str) or not Path(task_eval).is_file())
+        ):
+            missing.append("a4_task_eval_sources")
         if missing:
             raise ValueError(
                 "A4 requires existing input artifacts: " + ", ".join(missing)
@@ -1501,7 +1647,12 @@ def expand_specs(
                 )
         inputs = {
             field: str(Path(value).resolve())
-            for field in (*A4_BANK_FIELDS, *A4_ALIGNED_FIELDS, "a4_native_library")
+            for field in (
+                *A4_BANK_FIELDS,
+                *A4_ALIGNED_FIELDS,
+                "a4_task_eval_sources",
+                "a4_native_library",
+            )
             if (value := a4_inputs.get(field))
         }
     if not k_values or any(k < 0 for k in k_values):
@@ -1563,6 +1714,7 @@ def expand_specs(
                                 a4_patterns=inputs.get("a4_patterns"),
                                 a4_embeddings=inputs.get("a4_embeddings"),
                                 a4_test_sources=inputs.get("a4_test_sources"),
+                                a4_task_eval_sources=inputs.get("a4_task_eval_sources"),
                                 a4_retrieval_backend=a4_inputs.get(
                                     "a4_retrieval_backend", "native"
                                 ),
@@ -1631,7 +1783,12 @@ def _condition(
     if spec.method == "a4":
         inputs = {
             field: sha256_file(value)
-            for field in (*A4_BANK_FIELDS, *A4_ALIGNED_FIELDS, "a4_native_library")
+            for field in (
+                *A4_BANK_FIELDS,
+                *A4_ALIGNED_FIELDS,
+                "a4_task_eval_sources",
+                "a4_native_library",
+            )
             if (value := getattr(spec, field)) is not None
         }
         if spec.a4_retrieval_backend == "native" and spec.a4_native_library:
@@ -1767,7 +1924,10 @@ def make_manifest(
                     )
                 )
     if "a4" in methods:
-        runtime_a4 = (a4_inputs or {}).get("a4_data_mode") == "runtime"
+        sequential_a4 = (a4_inputs or {}).get("a4_data_mode") in {
+            "runtime",
+            "sequential-aligned",
+        }
         specs.extend(
             expand_specs(
                 output_dir,
@@ -1776,7 +1936,7 @@ def make_manifest(
                 k_values=k_values,
                 rank_values=rank_values,
                 epochs=epochs,
-                protocol="sequential" if runtime_a4 else "a4",
+                protocol="sequential" if sequential_a4 else "a4",
                 task_order=base_order,
                 heldout_tasks=heldout_tasks,
                 runtime_config=runtime_config,
@@ -1888,11 +2048,14 @@ def _command(
             command.extend(
                 ["--benchmark-pair", str(config.with_suffix(".a3-pair.json"))]
             )
-        if spec.a4_pairing is not None or spec.a4_data_mode == "runtime":
+        if spec.a4_pairing is not None or spec.a4_data_mode in {
+            "runtime",
+            "sequential-aligned",
+        }:
             command.extend(
                 ["--runtime-config", str(runtime_config or spec.runtime_config)]
             )
-        if spec.a4_data_mode == "aligned":
+        if spec.a4_data_mode in {"aligned", "sequential-aligned"}:
             for field in A4_ALIGNED_FIELDS:
                 value = getattr(spec, field)
                 if value is None:
@@ -1900,6 +2063,8 @@ def _command(
                 command.extend(
                     ["--" + field.removeprefix("a4_").replace("_", "-"), value]
                 )
+            if spec.a4_data_mode == "sequential-aligned" and spec.a4_task_eval_sources:
+                command.extend(["--task-eval-sources", spec.a4_task_eval_sources])
         elif spec.a4_data_mode != "runtime":
             raise ValueError(f"Unknown A4 data mode: {spec.a4_data_mode}")
         if spec.a4_retrieval_backend == "native":
@@ -2286,6 +2451,7 @@ def train_manifest(
             a4_patterns=raw.get("a4_patterns"),
             a4_embeddings=raw.get("a4_embeddings"),
             a4_test_sources=raw.get("a4_test_sources"),
+            a4_task_eval_sources=raw.get("a4_task_eval_sources"),
             a4_retrieval_backend=raw.get("a4_retrieval_backend", "native"),
             a4_native_library=raw.get("a4_native_library"),
             a4_mork_url=raw.get("a4_mork_url", "http://127.0.0.1:18000"),
@@ -2342,7 +2508,7 @@ def train_manifest(
                 if (
                     a4_post_eval
                     and spec.method == "a4"
-                    and spec.a4_data_mode == "aligned"
+                    and spec.a4_data_mode in {"aligned", "sequential-aligned"}
                     and a4_probes is not None
                 ):
                     post_eval_dir = _run_a4_post_eval(
@@ -2399,6 +2565,7 @@ def train_manifest(
         )
         if spec.a4_pairing is not None:
             _write_json(config.with_suffix(".a3-pair.json"), spec.a4_pairing)
+        run_start = time.perf_counter()
         with log_path.open("w", encoding="utf-8") as log:
             completed = subprocess.run(
                 _command(attempt_spec, config, runtime_config),
@@ -2408,6 +2575,7 @@ def train_manifest(
                 check=False,
                 env={**os.environ, "PYTHONUNBUFFERED": "1"},
             )
+        run_wall_time_s = time.perf_counter() - run_start
         if run_dir.is_dir():
             run_log = run_dir / "logs" / "stdout.log"
             run_log.parent.mkdir(parents=True, exist_ok=True)
@@ -2419,6 +2587,7 @@ def train_manifest(
                 spec.run_id,
                 status="failed",
                 returncode=completed.returncode,
+                run_wall_time_s=run_wall_time_s,
                 log=str(internal_log if internal_log.is_file() else log_path),
                 run_dir=str(run_dir),
             )
@@ -2445,11 +2614,11 @@ def train_manifest(
         meta = _read_json(run_dir / "meta.json")
         a4_result_fields = {}
         if spec.method == "a4":
-            expected_mode = (
-                "standalone_aligned"
-                if spec.a4_data_mode == "aligned"
-                else "runtime_sequential"
-            )
+            expected_mode = {
+                "aligned": "standalone_aligned",
+                "runtime": "runtime_sequential",
+                "sequential-aligned": "sequential_aligned",
+            }[spec.a4_data_mode]
             result = _read_json(results)
             if (
                 meta.get("a3_pairing") != spec.a4_pairing
@@ -2479,15 +2648,19 @@ def train_manifest(
         if spec.method == "a4" and spec.a4_data_mode == "aligned":
             realized_id = spec.run_id
         else:
-            realized_order = meta.get("runtime_data", {}).get("task_order")
+            realized_order = (meta.get("runtime_data") or {}).get(
+                "task_order"
+            ) or meta.get("task_order")
             if not realized_order:
                 raise RuntimeError(
-                    f"{spec.run_id}: meta.json has no runtime_data.task_order"
+                    f"{spec.run_id}: meta.json has no runtime_data.task_order or task_order"
                 )
             realized_id = spec.run_id + "-tasks-" + fingerprint(realized_order)[:12]
             condition["task_order"] = list(realized_order)
             condition["heldout_tasks"] = sorted(
-                meta["runtime_data"].get("heldout_tasks", spec.heldout_tasks)
+                (meta.get("runtime_data") or {}).get(
+                    "heldout_tasks", spec.heldout_tasks
+                )
             )
         condition.pop("condition_sha256", None)
         condition["condition_sha256"] = fingerprint(condition)
@@ -2517,6 +2690,7 @@ def train_manifest(
             spec.run_id,
             status="complete",
             returncode=0,
+            run_wall_time_s=run_wall_time_s,
             results=str(results),
             materialized_config=str(provenance_dir / "materialized_stage.yaml"),
             materialized_runtime_config=str(
@@ -2530,7 +2704,7 @@ def train_manifest(
         if (
             a4_post_eval
             and spec.method == "a4"
-            and spec.a4_data_mode == "aligned"
+            and spec.a4_data_mode in {"aligned", "sequential-aligned"}
             and a4_probes is not None
         ):
             post_eval_dir = _run_a4_post_eval(
@@ -2555,15 +2729,30 @@ def train_manifest(
 
 def _result_record(raw: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
     if run.get("method") == "a4":
-        runtime = raw.get("mode") == "runtime_sequential"
+        mode = raw.get("mode")
+        sequential = mode in {"runtime_sequential", "sequential_aligned"}
+        runtime = mode == "runtime_sequential"
+        data_mode = {
+            "runtime_sequential": "runtime",
+            "sequential_aligned": "sequential-aligned",
+            "standalone_aligned": "aligned",
+        }.get(str(mode), run.get("a4_data_mode", "aligned"))
         history = raw.get("after_task", [])
         validation = (
             (history[-1] if history else {})
-            if runtime
+            if sequential
             else {"a4": raw.get("validation", {})}
         )
-        test = raw.get("test", {}) if runtime else {"a4": raw.get("test", {})}
+        test = raw.get("test", {}) if sequential else {"a4": raw.get("test", {})}
         forgetting = raw.get("mean_forgetting", [])
+        mean_seen = raw.get("mean_seen_loss")
+        mean_seen_final = (
+            _mean_finite([mean_seen[-1]])
+            if isinstance(mean_seen, list) and mean_seen
+            else (
+                _mean_finite([mean_seen]) if not isinstance(mean_seen, list) else None
+            )
+        )
         validation_loss = _mean_finite([row.get("loss") for row in validation.values()])
         test_loss = _mean_finite([row.get("loss") for row in test.values()])
         return {
@@ -2572,8 +2761,9 @@ def _result_record(raw: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
             "seed": raw.get("seed", run["seed"]),
             "k": None,
             "rank": run.get("rank", 16),
-            "protocol": "sequential" if runtime else "a4",
-            "a4_data_mode": "runtime" if runtime else "aligned",
+            "protocol": "sequential" if sequential else "a4",
+            "a4_mode": mode,
+            "a4_data_mode": data_mode,
             "a4_arm": run.get("a4_arm") or ("ce_only" if runtime else "full"),
             "validation_scope": raw.get("validation_scope"),
             "task_order": raw.get("task_order", []),
@@ -2583,28 +2773,35 @@ def _result_record(raw: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
             "final_mean_loss": validation_loss,
             "final_mean_ppl": (
                 math.exp(validation_loss)
-                if runtime and validation_loss is not None
+                if sequential and validation_loss is not None
                 else validation.get("a4", {}).get("ppl")
             ),
             "final_test_mean_loss": test_loss,
             "final_test_mean_ppl": (
                 math.exp(test_loss)
-                if runtime and test_loss is not None
+                if sequential and test_loss is not None
                 else test.get("a4", {}).get("ppl")
             ),
             "loss_matrix": raw.get("loss_matrix", []),
             "perplexity_matrix": raw.get("perplexity_matrix", []),
             "mean_forgetting": forgetting[-1] if forgetting else None,
+            "mean_seen_loss": mean_seen_final,
+            "mean_seen_loss_history": (
+                mean_seen if isinstance(mean_seen, list) else None
+            ),
             "backward_transfer_ce": raw.get("backward_transfer_ce"),
             "after_task": history,
             "initial": raw.get("initial", {}),
             "task_epochs": raw.get("task_epochs", {}),
+            "task_metrics": raw.get("task_metrics", {}),
             "checkpoints": raw.get("checkpoints", []),
             "frozen_a3_baseline": raw.get("frozen_a3_baseline", {}),
             "a3_pairing": raw.get("a3_pairing"),
             "steps": raw.get("updates"),
             "tokens": sum(row.get("tokens", 0) for row in validation.values()) or None,
             "mean_step_time": raw.get("training_step_mean_ms"),
+            "run_wall_time_s": _mean_finite([run.get("run_wall_time_s")]),
+            "nonfinite_updates": 0,
             "params_unchanged": raw.get("frozen", {}).get("params_unchanged"),
             "results": run.get("results"),
             "heldout_transfer": None,
@@ -2808,6 +3005,11 @@ def evaluate_manifest(output_dir: Path) -> dict[str, Any]:
                 ),
             }
         record["residual_compressibility_by_domain"] = per_domain or None
+    failed_rows = [row for row in manifest["runs"] if row.get("status") == "failed"]
+    failed_by_method: dict[str, int] = {}
+    for row in failed_rows:
+        method = str(row.get("method", "unknown"))
+        failed_by_method[method] = failed_by_method.get(method, 0) + 1
     evaluation = {
         "schema": 2,
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -2820,6 +3022,8 @@ def evaluate_manifest(output_dir: Path) -> dict[str, Any]:
         "records": records,
         "completed_runs": sum(row.get("status") != "invalid" for row in records),
         "invalid_runs": sum(row.get("status") == "invalid" for row in records),
+        "failed_runs": len(failed_rows),
+        "failed_runs_by_method": failed_by_method,
         "planned_runs": len(manifest["runs"]),
     }
     _write_json(output_dir / "evaluation.json", evaluation)
@@ -2909,8 +3113,22 @@ def measurement_reason(record: dict[str, Any], metric: str) -> str:
     if metric == "forgetting" and record.get("validation_scope") == "shared":
         return "Shared ROCStories validation measures CE/PPL after each task."
     if metric.startswith("a4_"):
+        a4_eval = record.get("deployed_evaluation", {}).get("a4", {})
+        if metric in {
+            "a4_step_mean_ms",
+            "a4_cpu_index_mean_ms",
+            "a4_communication_mean_ms",
+            "a4_transfer_only_mean_ms",
+            "a4_full_bridge_p95_ms",
+            "a4_communication_p95_ms",
+        }:
+            return str(
+                a4_eval.get("latency_reason")
+                or a4_eval.get("symbolic_reason")
+                or "Latency measurement was not recorded."
+            )
         return str(
-            record.get("deployed_evaluation", {}).get("a4", {}).get("symbolic_reason")
+            a4_eval.get("symbolic_reason")
             or "A4 symbolic measurement was not recorded."
         )
     return str(
@@ -3170,7 +3388,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--runtime-config", type=Path, default=DEFAULT_RUNTIME_CONFIG)
     parser.add_argument("--runtime-source")
     parser.add_argument(
-        "--a4-data-mode", choices=("aligned", "runtime"), default="aligned"
+        "--a4-data-mode",
+        choices=("aligned", "runtime", "sequential-aligned"),
+        default="aligned",
     )
     parser.add_argument("--a4-arms", choices=tuple(A4_ARM_CONFIGS), nargs="+")
     parser.add_argument("--a4-a3-k", type=int, help="Select the paired A3 training K.")
@@ -3180,6 +3400,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--a4-patterns", type=Path)
     parser.add_argument("--a4-embeddings", type=Path)
     parser.add_argument("--a4-test-sources", type=Path)
+    parser.add_argument("--a4-task-eval-sources", type=Path)
     parser.add_argument(
         "--a4-retrieval-backend", choices=("native", "tcp"), default="native"
     )
@@ -3226,6 +3447,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "a4_patterns": str(args.a4_patterns) if args.a4_patterns else None,
         "a4_embeddings": str(args.a4_embeddings) if args.a4_embeddings else None,
         "a4_test_sources": str(args.a4_test_sources) if args.a4_test_sources else None,
+        "a4_task_eval_sources": (
+            str(args.a4_task_eval_sources) if args.a4_task_eval_sources else None
+        ),
         "a4_retrieval_backend": args.a4_retrieval_backend,
         "a4_native_library": (
             str(args.a4_native_library) if args.a4_native_library else None
@@ -3274,7 +3498,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if (
                 row.get("method") != "a4"
                 or row.get("status") != "complete"
-                or row.get("a4_data_mode", "aligned") != "aligned"
+                or row.get("a4_data_mode", "aligned")
+                not in {"aligned", "sequential-aligned"}
             ):
                 continue
             run_dir = Path(row.get("run_dir", ""))
