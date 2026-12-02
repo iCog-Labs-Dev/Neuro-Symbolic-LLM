@@ -1339,7 +1339,7 @@ def test_report_exact_metrics_and_missing_evidence(tmp_path):
         EXTERNAL_METRIC_SPECS
     )
     assert len(INTERNAL_METRIC_SPECS) == 16
-    assert len(EXTERNAL_METRIC_SPECS) == 24
+    assert len(EXTERNAL_METRIC_SPECS) == 25
     for label, _, _ in INTERNAL_METRIC_SPECS + EXTERNAL_METRIC_SPECS:
         assert label in content
     assert "No evaluated runs" in content
@@ -2137,6 +2137,23 @@ def test_sequential_aligned_a4_metrics_and_reporting(tmp_path: Path) -> None:
     general_md = report_path.read_text(encoding="utf-8")
     assert "Failed runs in manifest: 1" in general_md
     assert "A4 sequential-aligned full r16" in general_md
+    ext_lines = general_md.splitlines()
+    ext_header = next(
+        i
+        for i, line in enumerate(ext_lines)
+        if line.startswith("| Method | Validation loss")
+    )
+    ext_cols = [c.strip() for c in ext_lines[ext_header].strip("|").split("|")]
+    ext_a4_row = next(
+        line
+        for line in ext_lines[ext_header + 2 :]
+        if line.startswith("| A4 sequential-aligned full r16 |")
+    )
+    ext_vals = [c.strip() for c in ext_a4_row.strip("|").split("|")]
+    assert (
+        dict(zip(ext_cols, ext_vals, strict=True))["Backward transfer (CE)"]
+        == "-0.2 (n=1)"
+    )
 
     a4_md = (reports / "stage_A" / "A4" / "a4_result_and_visualization.md").read_text(
         encoding="utf-8"
@@ -2415,3 +2432,172 @@ def test_summary_outputs_mean_step_time_and_training_step_mean_ms(
     assert metrics_payload["runs"][1]["mean_step_time"] == pytest.approx(14.25)
     assert metrics_payload["runs"][1]["training_step_mean_ms"] == pytest.approx(14.25)
     assert "Training step mean (ms)" not in metrics_payload["runs"][1]["na_reasons"]
+
+
+def test_backward_transfer_computed_globally_from_loss_matrix(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    reports = tmp_path / "reports"
+    records = []
+    # A1-A3 sequential runs emit raw["loss"] matrices in results.json without backward_transfer_ce.
+    expected_bwt = {
+        "a1": -0.2,
+        "a2": 0.1,
+        "a3": 0.35,
+    }
+    for method, bwt in expected_bwt.items():
+        run_dir = runs / f"{method}-seq" / "attempt-0001"
+        run_dir.mkdir(parents=True)
+        cfg = tmp_path / f"{method}_cfg.yaml"
+        cfg.write_text(yaml.safe_dump({"training": {"seed": 0}}), encoding="utf-8")
+        # 2x2 L[t, j]: diagonal[:-1] - L[-1, :-1] == L[0, 0] - L[1, 0] == bwt
+        l00 = 3.0
+        l10 = l00 - bwt
+        res_path = run_dir / "results.json"
+        _write_json(
+            res_path,
+            {
+                "domains": ["task_1", "task_2"],
+                "loss": [[l00, 3.8], [l10, 2.5]],
+                "ppl": [[math.exp(l00), math.exp(3.8)], [math.exp(l10), math.exp(2.5)]],
+                "base_loss": [4.0, 4.0],
+                "mean_forgetting": [None, max(0.0, -bwt)],
+                "test": {
+                    "task_1": {"loss": l10, "base_loss": 4.0},
+                    "task_2": {"loss": 2.5, "base_loss": 4.0},
+                },
+            },
+        )
+        _write_json(
+            run_dir / "meta.json",
+            {"runtime_data": {"task_order": ["task_1", "task_2"]}},
+        )
+        records.append(
+            runner._result_record(
+                runner._read_json(res_path),
+                {
+                    "run_id": f"{method}-seq",
+                    "method": method,
+                    "seed": 0,
+                    "rank": 16,
+                    "k": 4 if method == "a3" else None,
+                    "protocol": "sequential",
+                    "runtime_source": "separate",
+                    "runtime_data_sha256": "shared",
+                    "task_order": ["task_1", "task_2"],
+                    "heldout_tasks": [],
+                    "config": str(cfg),
+                    "materialized_config": str(cfg),
+                    "run_dir": str(run_dir),
+                    "results": str(res_path),
+                    "status": "complete",
+                },
+            )
+        )
+    # Sequential A4 run with 3x3 loss_matrix only (no precomputed backward_transfer_ce)
+    a4_dir = runs / "a4-seq" / "attempt-0001"
+    a4_dir.mkdir(parents=True)
+    a4_cfg = tmp_path / "a4_cfg.yaml"
+    a4_cfg.write_text(yaml.safe_dump({"training": {"seed": 0}}), encoding="utf-8")
+    a4_res_path = a4_dir / "results.json"
+    _write_json(
+        a4_res_path,
+        {
+            "stage": "A4",
+            "mode": "sequential_aligned",
+            "seed": 0,
+            "task_order": ["task_1", "task_2", "task_3"],
+            "validation_scope": "fixed_held_out_groups",
+            "initial": {},
+            "after_task": [
+                {
+                    "task_1": {"loss": 3.0, "ppl": math.exp(3.0)},
+                    "task_2": {"loss": 3.4, "ppl": math.exp(3.4)},
+                    "task_3": {"loss": 3.8, "ppl": math.exp(3.8)},
+                },
+                {
+                    "task_1": {"loss": 2.9, "ppl": math.exp(2.9)},
+                    "task_2": {"loss": 2.8, "ppl": math.exp(2.8)},
+                    "task_3": {"loss": 3.7, "ppl": math.exp(3.7)},
+                },
+                {
+                    "task_1": {"loss": 2.7, "ppl": math.exp(2.7)},
+                    "task_2": {"loss": 3.0, "ppl": math.exp(3.0)},
+                    "task_3": {"loss": 2.5, "ppl": math.exp(2.5)},
+                },
+            ],
+            # mean([3.0 - 2.7, 2.8 - 3.0]) = mean([0.3, -0.2]) = 0.05
+            "loss_matrix": [[3.0, 3.4, 3.8], [2.9, 2.8, 3.7], [2.7, 3.0, 2.5]],
+            "mean_forgetting": [None, 0.0, 0.1],
+            "test": {"task_1": {"loss": 2.8, "ppl": math.exp(2.8)}},
+        },
+    )
+    records.append(
+        runner._result_record(
+            runner._read_json(a4_res_path),
+            {
+                "run_id": "a4-seq",
+                "method": "a4",
+                "seed": 0,
+                "rank": 16,
+                "protocol": "sequential",
+                "a4_data_mode": "sequential-aligned",
+                "a4_arm": "full",
+                "config": str(a4_cfg),
+                "materialized_config": str(a4_cfg),
+                "run_dir": str(a4_dir),
+                "results": str(a4_res_path),
+                "status": "complete",
+            },
+        )
+    )
+    for rec in records:
+        rec["deployed_evaluation"] = {"domains": {}, "a4": {}}
+        if rec["method"] != "a4":
+            rec["runtime_data_sha256"] = "shared"
+
+    # Joint / shared-validation records must stay N/A even if a loss_matrix exists.
+    joint_rec = {
+        "run_id": "a1-joint",
+        "method": "a1",
+        "seed": 0,
+        "rank": 16,
+        "protocol": "joint",
+        "loss_matrix": [[3.0, 3.5], [2.8, 2.6]],
+    }
+    assert metric_values_for_record(joint_rec, "backward_transfer", 16) == []
+    assert "Joint protocol" in measurement_reason(joint_rec, "backward_transfer")
+
+    _write_json(runs / "manifest.json", {"runtime_source": "separate"})
+    _write_json(runs / "evaluation.json", {"records": records})
+    general_md = report_manifest(runs, report_rank=16, report_dir=reports).read_text(
+        encoding="utf-8"
+    )
+    lines = general_md.splitlines()
+    header = next(
+        i
+        for i, line in enumerate(lines)
+        if line.startswith("| Method | Validation loss")
+    )
+    cols = [c.strip() for c in lines[header].strip("|").split("|")]
+    by_method = {}
+    for line in lines[header + 2 :]:
+        if not line.startswith("|"):
+            break
+        cells = [c.strip() for c in line.strip("|").split("|")]
+        row_map = dict(zip(cols, cells, strict=True))
+        by_method[row_map["Method"]] = row_map["Backward transfer (CE)"]
+
+    assert by_method["A1"] == "-0.2 (n=1)"
+    assert by_method["A2"] == "0.1 (n=1)"
+    assert by_method["A3"] == "0.35 (n=1)"
+    assert by_method["A4 sequential-aligned full r16"] == "0.05 (n=1)"
+
+    metrics_payload = runner._read_json(reports / "metrics.json")
+    assert "backward_transfer" in metrics_payload["metrics"]
+    for row, expected in zip(
+        metrics_payload["runs"], (-0.2, 0.1, 0.35, 0.05), strict=True
+    ):
+        assert row["backward_transfer_ce"] == pytest.approx(expected)
+        assert row["metrics"]["backward_transfer"]["values"][0] == pytest.approx(
+            expected
+        )

@@ -482,6 +482,7 @@ EXTERNAL_METRIC_SPECS = (
     ("Held-out test loss", "test_loss", "lower"),
     ("Held-out test perplexity", "test_perplexity", "lower"),
     ("Validation-loss forgetting", "forgetting", "lower"),
+    ("Backward transfer (CE)", "backward_transfer", "higher"),
     ("On-domain KL drift", "domain_kl", "lower"),
     ("Token accuracy", "token_accuracy", "higher"),
     ("Calibration ECE", "calibration", "lower"),
@@ -540,6 +541,34 @@ def _mean_finite(values: list[Any]) -> float | None:
         and math.isfinite(float(value))
     ]
     return float(np.mean(numeric)) if numeric else None
+
+
+def _backward_transfer_from_loss_matrix(
+    loss_matrix: Any,
+    *,
+    protocol: str | None = None,
+    validation_scope: str | None = None,
+) -> float | None:
+    """Compute mean backward transfer L[j, j] - L[-1, j] from a square T x T loss matrix."""
+    if protocol == "joint" or validation_scope == "shared":
+        return None
+    if not isinstance(loss_matrix, list | tuple) or len(loss_matrix) < 2:
+        return None
+    num_tasks = len(loss_matrix)
+    rows: list[list[float]] = []
+    for row in loss_matrix:
+        if not isinstance(row, list | tuple) or len(row) != num_tasks:
+            return None
+        parsed_row: list[float] = []
+        for value in row:
+            if value is None:
+                parsed_row.append(math.nan)
+            elif isinstance(value, bool) or not isinstance(value, int | float):
+                return None
+            else:
+                parsed_row.append(float(value))
+        rows.append(parsed_row)
+    return _mean_finite([rows[j][j] - rows[-1][j] for j in range(num_tasks - 1)])
 
 
 def _a4_symbolic_metrics(
@@ -2755,6 +2784,13 @@ def _result_record(raw: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
         )
         validation_loss = _mean_finite([row.get("loss") for row in validation.values()])
         test_loss = _mean_finite([row.get("loss") for row in test.values()])
+        backward_transfer = _mean_finite([raw.get("backward_transfer_ce")])
+        if backward_transfer is None and sequential:
+            backward_transfer = _backward_transfer_from_loss_matrix(
+                raw.get("loss_matrix"),
+                protocol="sequential",
+                validation_scope=raw.get("validation_scope"),
+            )
         return {
             "run_id": run["run_id"],
             "method": "a4",
@@ -2789,7 +2825,7 @@ def _result_record(raw: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
             "mean_seen_loss_history": (
                 mean_seen if isinstance(mean_seen, list) else None
             ),
-            "backward_transfer_ce": raw.get("backward_transfer_ce"),
+            "backward_transfer_ce": backward_transfer,
             "after_task": history,
             "initial": raw.get("initial", {}),
             "task_epochs": raw.get("task_epochs", {}),
@@ -2855,6 +2891,15 @@ def _result_record(raw: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
         "perplexity_matrix": perplexities,
         "mean_forgetting": (
             raw.get("mean_forgetting", [])[-1] if raw.get("mean_forgetting") else None
+        ),
+        "backward_transfer_ce": (
+            _mean_finite([raw.get("backward_transfer_ce")])
+            if _mean_finite([raw.get("backward_transfer_ce")]) is not None
+            else _backward_transfer_from_loss_matrix(
+                losses,
+                protocol=run.get("protocol", "sequential"),
+                validation_scope=raw.get("validation_scope"),
+            )
         ),
         "steps": raw.get("steps"),
         "tokens": raw.get("tokens"),
@@ -3057,10 +3102,24 @@ def _report_metric_value(record: dict[str, Any], metric: str, rank: int) -> list
         "test_loss": "final_test_mean_loss",
         "test_perplexity": "final_test_mean_ppl",
         "forgetting": "mean_forgetting",
+        "backward_transfer": "backward_transfer_ce",
     }
     deployed = record.get("deployed_evaluation", {})
     representation = deployed.get("representation", {})
-    if metric in fields:
+    if metric == "backward_transfer":
+        value = (
+            None
+            if record.get("protocol") == "joint"
+            or record.get("validation_scope") == "shared"
+            else record.get("backward_transfer_ce")
+        )
+        if value is None:
+            value = _backward_transfer_from_loss_matrix(
+                record.get("loss_matrix"),
+                protocol=record.get("protocol"),
+                validation_scope=record.get("validation_scope"),
+            )
+    elif metric in fields:
         value = record.get(fields[metric])
     elif record.get("method") == "a4" and metric in {
         "domain_kl",
@@ -3112,6 +3171,22 @@ def measurement_reason(record: dict[str, Any], metric: str) -> str:
         )
     if metric == "forgetting" and record.get("validation_scope") == "shared":
         return "Shared ROCStories validation measures CE/PPL after each task."
+    if metric == "backward_transfer":
+        if record.get("validation_scope") == "shared":
+            return (
+                "Shared ROCStories validation measures CE/PPL after each task "
+                "without per-task matrices for backward transfer."
+            )
+        if record.get("protocol") == "joint":
+            return "Joint protocol has no sequential task order for backward transfer."
+        if record.get("a4_mode") == "standalone_aligned" or (
+            record.get("method") == "a4" and record.get("a4_data_mode") == "aligned"
+        ):
+            return "Standalone single-task A4 has no sequential task matrix."
+        return (
+            "Requires a sequential multi-task validation loss matrix (T >= 2) "
+            "with distinct task splits."
+        )
     if metric.startswith("a4_"):
         a4_eval = record.get("deployed_evaluation", {}).get("a4", {})
         if metric in {

@@ -629,6 +629,14 @@ def report_manifest(
                     "run_id": row["run_id"],
                     "task_order": row.get("task_order", []),
                     "mean_step_time": _record_mean_step_time(row),
+                    "backward_transfer_ce": next(
+                        iter(
+                            metric_values_for_record(
+                                row, "backward_transfer", int(row.get("rank", 16))
+                            )
+                        ),
+                        None,
+                    ),
                     **(
                         {
                             **{
@@ -642,7 +650,6 @@ def report_manifest(
                                     "protocol",
                                     "validation_scope",
                                     "after_task",
-                                    "backward_transfer_ce",
                                     "mean_seen_loss",
                                     "run_wall_time_s",
                                     "nonfinite_updates",

@@ -60,6 +60,7 @@ implemented measurements, not claims that a model run has succeeded.
 | External | Held-out test loss | Mean task test CE from runner results; test split is distinct from validation. |
 | External | Held-out test perplexity | Exponential of mean task test CE. |
 | External | Validation-loss forgetting | Shared runner's final mean validation-loss forgetting. |
+| External | Backward transfer (CE) | Mean `L[j, j] - L[T-1, j]` across sequential tasks with distinct validation splits (`T >= 2`); N/A on shared validation, joint, or single-task runs. |
 | External | On-domain KL drift | Final checkpoint versus frozen base on loader-provided held-out test batches. |
 | External | Token accuracy | Correct next-token predictions using the shared masked-token formula on test batches. |
 | External | Calibration ECE | Shared calibration bins pooled over test batches within each dataset. |
@@ -196,6 +197,7 @@ The shared metric inventory is:
 | Validation loss, perplexity | Aligned `validation` or sequential `after_task` (`runtime_sequential` / `sequential_aligned`) in `results.json` | Computed by the shared evaluator |
 | Held-out test loss, perplexity | Aligned `test` with `--test-sources`, or sequential runtime/aligned test splits | Computed by the shared evaluator |
 | Validation-loss forgetting | Sequential evaluation on distinct task validation sets (`higher_is_better=False`) | Shared runner output |
+| Backward transfer (CE) | Mean `L[j, j] - L[T-1, j]` in `results.json` or from sequential `loss_matrix` | Computed from saved sequential `loss_matrix` in `benchmark.py` (when `T >= 2` and non-shared) |
 | Mean seen loss | `sequential_aligned` `results.json["mean_seen_loss"]` when task validation splits exist; N/A with reason on shared ROCStories validation or `runtime_sequential` | Not in A4 Run Evidence |
 | Key loss, Value loss | Per-task and final means from `sequential_aligned` `results.json["task_metrics"][task]["mean_per_update"]`; N/A with reason in `runtime_sequential` (CE-only) | N/A: continuous residual stages |
 | Gradient norms (mean / max) | Mean and max of `gradient_norm` and `*_grad_norm` across `train` events in `metrics.jsonl` | Not in A4 detail table |
