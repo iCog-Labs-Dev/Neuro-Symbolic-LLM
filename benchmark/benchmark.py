@@ -2835,8 +2835,11 @@ def _result_record(raw: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
                     if isinstance(shared_entry, Mapping)
                     else None
                 )
+                use_shared_ppl = shared_ppl is not None and (
+                    mode == "sequential_aligned" or len(validation) > 1
+                )
                 validation_ppl = (
-                    shared_ppl if shared_ppl is not None else math.exp(validation_loss)
+                    shared_ppl if use_shared_ppl else math.exp(validation_loss)
                 )
         else:
             validation_loss = _mean_finite(
