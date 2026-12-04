@@ -476,6 +476,13 @@ A4_ALIGNED_FIELDS = (
     "a4_alignment_labels",
     "a4_test_sources",
 )
+DEFAULT_A4_MORK_URL = "http://127.0.0.1:8000"
+
+
+def _default_a4_mork_url() -> str:
+    return os.environ.get("MORK_SERVER_URL") or DEFAULT_A4_MORK_URL
+
+
 EXTERNAL_METRIC_SPECS = (
     ("Validation loss", "validation_loss", "lower"),
     ("Perplexity", "perplexity", "lower"),
@@ -803,7 +810,7 @@ class RunSpec:
     a4_task_eval_sources: str | None = None
     a4_retrieval_backend: str = "native"
     a4_native_library: str | None = None
-    a4_mork_url: str = "http://127.0.0.1:18000"
+    a4_mork_url: str = DEFAULT_A4_MORK_URL
     a4_retrieval_host: str = "127.0.0.1"
     a4_retrieval_port: int = 19091
 
@@ -1775,8 +1782,9 @@ def expand_specs(
                                     "a4_retrieval_backend", "native"
                                 ),
                                 a4_native_library=inputs.get("a4_native_library"),
-                                a4_mork_url=a4_inputs.get(
-                                    "a4_mork_url", "http://127.0.0.1:18000"
+                                a4_mork_url=(
+                                    a4_inputs.get("a4_mork_url")
+                                    or _default_a4_mork_url()
                                 ),
                                 a4_retrieval_host=a4_inputs.get(
                                     "a4_retrieval_host", "127.0.0.1"
@@ -2511,7 +2519,7 @@ def train_manifest(
             a4_task_eval_sources=raw.get("a4_task_eval_sources"),
             a4_retrieval_backend=raw.get("a4_retrieval_backend", "native"),
             a4_native_library=raw.get("a4_native_library"),
-            a4_mork_url=raw.get("a4_mork_url", "http://127.0.0.1:18000"),
+            a4_mork_url=raw.get("a4_mork_url") or _default_a4_mork_url(),
             a4_retrieval_host=raw.get("a4_retrieval_host", "127.0.0.1"),
             a4_retrieval_port=int(raw.get("a4_retrieval_port", 19091)),
         )
@@ -3518,7 +3526,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--a4-post-eval", action="store_true")
     parser.add_argument("--a4-probes", type=Path)
     parser.add_argument("--a4-skip-latency", action="store_true")
-    parser.add_argument("--a4-mork-url", default="http://127.0.0.1:18000")
+    parser.add_argument(
+        "--a4-mork-url",
+        default=None,
+        help=f"MORK server URL (default: $MORK_SERVER_URL or {DEFAULT_A4_MORK_URL}).",
+    )
     parser.add_argument("--a4-retrieval-host", default="127.0.0.1")
     parser.add_argument("--a4-retrieval-port", type=int, default=19091)
     args = parser.parse_args(argv)
@@ -3564,7 +3576,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "a4_native_library": (
             str(args.a4_native_library) if args.a4_native_library else None
         ),
-        "a4_mork_url": args.a4_mork_url,
+        "a4_mork_url": args.a4_mork_url or _default_a4_mork_url(),
         "a4_retrieval_host": args.a4_retrieval_host,
         "a4_retrieval_port": args.a4_retrieval_port,
     }

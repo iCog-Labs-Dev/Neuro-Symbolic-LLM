@@ -2729,3 +2729,179 @@ def test_a4_materialize_keeps_original_config_and_a1_a3_unchanged(
         runner._set_method_variant(expected, spec)
         expected_bytes = yaml.safe_dump(expected, sort_keys=False).encode("utf-8")
         assert actual_bytes == expected_bytes
+
+
+def test_a4_mork_url_defaults_overrides_and_preserved_manifests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("MORK_SERVER_URL", raising=False)
+    monkeypatch.setattr(
+        runner, "source_fingerprint", lambda _root: {"source_sha256": "src"}
+    )
+    bank: dict[str, str] = {}
+    for field in runner.A4_BANK_FIELDS:
+        path = tmp_path / field
+        path.write_text(field, encoding="utf-8")
+        bank[field] = str(path)
+
+    # Default in generated command & planned manifest is http://127.0.0.1:8000 (unchanged condition hash).
+    out_default = tmp_path / "bench_default"
+    runner.main(
+        [
+            "plan",
+            "--output-dir",
+            str(out_default),
+            "--methods",
+            "a4",
+            "--seeds",
+            "0",
+            "--ranks",
+            "16",
+            "--a4-data-mode",
+            "runtime",
+            "--a4-retrieval-backend",
+            "tcp",
+            "--a4-patterns",
+            bank["a4_patterns"],
+            "--a4-embeddings",
+            bank["a4_embeddings"],
+        ]
+    )
+    default_manifest = runner._read_json(out_default / "manifest.json")
+    default_row = default_manifest["runs"][0]
+    assert default_row["a4_mork_url"] == "http://127.0.0.1:8000"
+    default_spec = runner.expand_specs(
+        out_default,
+        seeds=[0],
+        methods=["a4"],
+        k_values=[4],
+        rank_values=[16],
+        a4_inputs={**bank, "a4_data_mode": "runtime", "a4_retrieval_backend": "tcp"},
+    )[0]
+    default_spec = replace(default_spec, a4_warm_start=str(tmp_path / "a3.npz"))
+    default_cmd = runner._command(
+        default_spec, Path(default_manifest["runs"][0]["materialized_config"])
+    )
+    assert default_cmd[default_cmd.index("--mork-url") + 1] == "http://127.0.0.1:8000"
+
+    # MORK_SERVER_URL overrides default when CLI flag is omitted; explicit --a4-mork-url always wins.
+    monkeypatch.setenv("MORK_SERVER_URL", "http://127.0.0.1:8123")
+    out_env = tmp_path / "bench_env"
+    runner.main(
+        [
+            "plan",
+            "--output-dir",
+            str(out_env),
+            "--methods",
+            "a4",
+            "--seeds",
+            "0",
+            "--ranks",
+            "16",
+            "--a4-data-mode",
+            "runtime",
+            "--a4-retrieval-backend",
+            "tcp",
+            "--a4-patterns",
+            bank["a4_patterns"],
+            "--a4-embeddings",
+            bank["a4_embeddings"],
+        ]
+    )
+    assert (
+        runner._read_json(out_env / "manifest.json")["runs"][0]["a4_mork_url"]
+        == "http://127.0.0.1:8123"
+    )
+
+    out_cli = tmp_path / "bench_cli"
+    runner.main(
+        [
+            "plan",
+            "--output-dir",
+            str(out_cli),
+            "--methods",
+            "a4",
+            "--seeds",
+            "0",
+            "--ranks",
+            "16",
+            "--a4-data-mode",
+            "runtime",
+            "--a4-retrieval-backend",
+            "tcp",
+            "--a4-patterns",
+            bank["a4_patterns"],
+            "--a4-embeddings",
+            bank["a4_embeddings"],
+            "--a4-mork-url",
+            "http://127.0.0.1:9009",
+        ]
+    )
+    cli_row = runner._read_json(out_cli / "manifest.json")["runs"][0]
+    assert cli_row["a4_mork_url"] == "http://127.0.0.1:9009"
+    assert cli_row["condition_sha256"] == default_row["condition_sha256"]
+
+    # Existing manifests keep their recorded a4_mork_url during train_manifest.
+    a3_dir = tmp_path / "a3_run" / "attempt-0001"
+    (a3_dir / "checkpoints").mkdir(parents=True)
+    a3_ckpt = a3_dir / "checkpoints" / "a3hybrid_final.npz"
+    a3_ckpt.write_bytes(b"a3")
+    (a3_dir / "config.yaml").write_text(
+        yaml.safe_dump({"training": {"seed": 0}}), encoding="utf-8"
+    )
+    existing = tmp_path / "bench_existing"
+    existing_manifest = runner.make_manifest(
+        existing,
+        seeds=[0],
+        methods=["a4"],
+        k_values=[4],
+        rank_values=[16],
+        a4_inputs={
+            **bank,
+            "a4_data_mode": "runtime",
+            "a4_retrieval_backend": "tcp",
+            "a4_mork_url": "http://127.0.0.1:18000",
+        },
+    )
+    monkeypatch.setattr(
+        runner,
+        "_resolve_a4_warm_start",
+        lambda _m, _r: {
+            "run_id": "a3",
+            "checkpoint": str(a3_ckpt),
+            "task_order": ["t1"],
+        },
+    )
+    seen_urls: list[str] = []
+
+    def fake_run(command: list[str], **_kwargs: Any) -> SimpleNamespace:
+        seen_urls.append(command[command.index("--mork-url") + 1])
+        folder = (
+            Path(command[command.index("--output-dir") + 1])
+            / command[command.index("--run-name") + 1]
+        )
+        cfg = Path(command[command.index("--config") + 1])
+        (folder / "checkpoints").mkdir(parents=True)
+        (folder / "checkpoints" / "a4-final.npz").touch()
+        (folder / "config.yaml").write_bytes(cfg.read_bytes())
+        _write_json(folder / "meta.json", {"runtime_data": {"task_order": ["t1"]}})
+        _write_json(
+            folder / "results.json",
+            {
+                "mode": "runtime_sequential",
+                "seed": 0,
+                "a3_pairing": {
+                    "run_id": "a3",
+                    "checkpoint": str(a3_ckpt),
+                    "task_order": ["t1"],
+                },
+                "task_order": ["t1"],
+                "checkpoints": ["checkpoints/a4-final.npz"],
+            },
+        )
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    assert existing_manifest["runs"][0]["a4_mork_url"] == "http://127.0.0.1:18000"
+    runner.train_manifest(existing)
+    assert seen_urls == ["http://127.0.0.1:18000"]

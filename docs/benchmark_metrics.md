@@ -246,7 +246,9 @@ Use source-disjoint held-out documents with independently verified template IDs.
 Optionally add `--a4-skip-latency` or `--a4-native-library PATH`. Diagnostics
 are written outside immutable A4 run directories under
 `<output-dir>/a4_post_eval/<run_id>/`; individual failures are recorded as N/A
-and do not fail the benchmark.
+and do not fail the benchmark. When the A4 MORK server is used, the benchmark
+defaults to `MORK_SERVER_URL` if set or `http://127.0.0.1:8000` (matching
+`docker-compose.yml` and `.env.example`); override per run with `--a4-mork-url URL`.
 
 ## Files and output ownership
 
