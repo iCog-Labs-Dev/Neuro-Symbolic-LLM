@@ -2601,3 +2601,78 @@ def test_backward_transfer_computed_globally_from_loss_matrix(tmp_path: Path) ->
         assert row["metrics"]["backward_transfer"]["values"][0] == pytest.approx(
             expected
         )
+
+
+def test_backward_transfer_incomplete_matrix_returns_na_with_reason(
+    tmp_path: Path,
+) -> None:
+    complete = [[3.0, 3.4, 3.8], [2.9, 2.8, 3.7], [2.7, 3.0, 2.5]]
+    assert runner._backward_transfer_from_loss_matrix(
+        complete, protocol="sequential"
+    ) == pytest.approx(0.05)
+
+    # Unrequired upper-triangle / final-diagonal cells do not invalidate BWT.
+    unrequired_nan = [[3.0, math.nan, None], [2.9, 2.8, math.nan], [2.7, 3.0, math.nan]]
+    assert runner._backward_transfer_from_loss_matrix(
+        unrequired_nan, protocol="sequential"
+    ) == pytest.approx(0.05)
+
+    # Non-finite or None in required diagonal or final-row cells must return None.
+    nan_diag = [[3.0, 3.4, 3.8], [2.9, math.nan, 3.7], [2.7, 3.0, 2.5]]
+    nan_last = [[3.0, 3.4, 3.8], [2.9, 2.8, 3.7], [math.nan, 3.0, 2.5]]
+    none_last = [[3.0, 3.4, 3.8], [2.9, 2.8, 3.7], [2.7, None, 2.5]]
+    for bad in (nan_diag, nan_last, none_last):
+        assert (
+            runner._backward_transfer_from_loss_matrix(bad, protocol="sequential")
+            is None
+        )
+
+    # Caller with non-finite backward_transfer_ce falls back to incomplete matrix -> N/A + reason.
+    record = runner._result_record(
+        {
+            "domains": ["t_alpha", "t_beta", "t_gamma"],
+            "loss": nan_last,
+            "ppl": [[math.exp(3.0)] * 3] * 3,
+            "base_loss": [4.0, 4.0, 4.0],
+            "backward_transfer_ce": float("nan"),
+        },
+        {
+            "run_id": "a1-incomplete",
+            "method": "a1",
+            "seed": 0,
+            "rank": 16,
+            "protocol": "sequential",
+            "task_order": ["t_alpha", "t_beta", "t_gamma"],
+            "heldout_tasks": [],
+        },
+    )
+    record["deployed_evaluation"] = {"domains": {}}
+    assert record["backward_transfer_ce"] is None
+    assert metric_values_for_record(record, "backward_transfer", 16) == []
+    assert (
+        measurement_reason(record, "backward_transfer")
+        == "loss matrix incomplete: missing evaluation for task t_alpha"
+    )
+
+    # Also verify non-finite core value directly on a raw record dict with incomplete matrix.
+    raw_nan_record = {
+        **record,
+        "backward_transfer_ce": float("nan"),
+    }
+    assert metric_values_for_record(raw_nan_record, "backward_transfer", 16) == []
+    assert (
+        measurement_reason(raw_nan_record, "backward_transfer")
+        == "loss matrix incomplete: missing evaluation for task t_alpha"
+    )
+
+    runs = tmp_path / "runs"
+    reports = tmp_path / "reports"
+    _write_json(runs / "manifest.json", {"runtime_source": "separate"})
+    _write_json(runs / "evaluation.json", {"records": [record]})
+    report_md = report_manifest(runs, report_rank=16, report_dir=reports).read_text(
+        encoding="utf-8"
+    )
+    assert (
+        "Backward transfer (CE): loss matrix incomplete: missing evaluation for task t_alpha"
+        in report_md
+    )

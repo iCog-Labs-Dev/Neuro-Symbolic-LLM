@@ -543,6 +543,41 @@ def _mean_finite(values: list[Any]) -> float | None:
     return float(np.mean(numeric)) if numeric else None
 
 
+def _is_finite_number(value: Any) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, int | float)
+        and math.isfinite(float(value))
+    )
+
+
+def _backward_transfer_missing_task(
+    loss_matrix: Any,
+    task_names: Sequence[str] = (),
+) -> tuple[bool, str | None]:
+    """Check whether required BWT cells exist; return (is_square_t2, missing_reason)."""
+    if not isinstance(loss_matrix, list | tuple) or len(loss_matrix) < 2:
+        return False, None
+    num_tasks = len(loss_matrix)
+    for row in loss_matrix:
+        if not isinstance(row, list | tuple) or len(row) != num_tasks:
+            return False, "loss matrix incomplete: non-square validation loss matrix."
+    for j in range(num_tasks - 1):
+        diag = loss_matrix[j][j]
+        final = loss_matrix[num_tasks - 1][j]
+        if not (_is_finite_number(diag) and _is_finite_number(final)):
+            label = (
+                str(task_names[j])
+                if j < len(task_names) and task_names[j]
+                else f"task_{j}"
+            )
+            return (
+                True,
+                f"loss matrix incomplete: missing evaluation for task {label}",
+            )
+    return True, None
+
+
 def _backward_transfer_from_loss_matrix(
     loss_matrix: Any,
     *,
@@ -552,23 +587,15 @@ def _backward_transfer_from_loss_matrix(
     """Compute mean backward transfer L[j, j] - L[-1, j] from a square T x T loss matrix."""
     if protocol == "joint" or validation_scope == "shared":
         return None
-    if not isinstance(loss_matrix, list | tuple) or len(loss_matrix) < 2:
+    is_square_t2, missing_reason = _backward_transfer_missing_task(loss_matrix)
+    if not is_square_t2 or missing_reason is not None:
         return None
     num_tasks = len(loss_matrix)
-    rows: list[list[float]] = []
-    for row in loss_matrix:
-        if not isinstance(row, list | tuple) or len(row) != num_tasks:
-            return None
-        parsed_row: list[float] = []
-        for value in row:
-            if value is None:
-                parsed_row.append(math.nan)
-            elif isinstance(value, bool) or not isinstance(value, int | float):
-                return None
-            else:
-                parsed_row.append(float(value))
-        rows.append(parsed_row)
-    return _mean_finite([rows[j][j] - rows[-1][j] for j in range(num_tasks - 1)])
+    deltas = [
+        float(loss_matrix[j][j]) - float(loss_matrix[num_tasks - 1][j])
+        for j in range(num_tasks - 1)
+    ]
+    return float(np.mean(deltas))
 
 
 def _a4_symbolic_metrics(
@@ -3106,12 +3133,13 @@ def _report_metric_value(record: dict[str, Any], metric: str, rank: int) -> list
     }
     deployed = record.get("deployed_evaluation", {})
     representation = deployed.get("representation", {})
+    value: Any
     if metric == "backward_transfer":
         value = (
             None
             if record.get("protocol") == "joint"
             or record.get("validation_scope") == "shared"
-            else record.get("backward_transfer_ce")
+            else _mean_finite([record.get("backward_transfer_ce")])
         )
         if value is None:
             value = _backward_transfer_from_loss_matrix(
@@ -3183,6 +3211,12 @@ def measurement_reason(record: dict[str, Any], metric: str) -> str:
             record.get("method") == "a4" and record.get("a4_data_mode") == "aligned"
         ):
             return "Standalone single-task A4 has no sequential task matrix."
+        task_names = record.get("task_order") or record.get("domains") or ()
+        _, missing_reason = _backward_transfer_missing_task(
+            record.get("loss_matrix"), task_names
+        )
+        if missing_reason is not None:
+            return missing_reason
         return (
             "Requires a sequential multi-task validation loss matrix (T >= 2) "
             "with distinct task splits."
