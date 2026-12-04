@@ -410,6 +410,13 @@ def _a4_detail_table(
             f"value, so completed runs record 0 non-finite updates and failed/aborted runs "
             f"are counted separately ({failed_a4_runs} failed A4 runs).",
             "",
+            "Validation aggregation rule: when `shared_validation` is present, overall "
+            "validation CE/PPL equals `shared_validation` directly (reporting N/A if "
+            "non-finite instead of falling back to group means so overlapping partitions "
+            "are not double-counted), while continual-learning metrics (loss matrix, "
+            "forgetting, mean seen loss, backward transfer) use only the three held-out "
+            "groups and test CE/PPL uses `shared_test`.",
+            "",
         ]
     )
     for record in records:

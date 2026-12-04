@@ -2905,3 +2905,95 @@ def test_a4_mork_url_defaults_overrides_and_preserved_manifests(
     assert existing_manifest["runs"][0]["a4_mork_url"] == "http://127.0.0.1:18000"
     runner.train_manifest(existing)
     assert seen_urls == ["http://127.0.0.1:18000"]
+
+
+def test_sequential_aligned_overall_ce_ppl_uses_shared_validation(
+    tmp_path: Path,
+) -> None:
+    # 4-key validation dict: shared_validation + 3 held-out groups with distinct losses.
+    final_eval = {
+        "shared_validation": {"loss": 2.1, "ppl": 8.5, "tokens": 100},
+        "group_1": {"loss": 3.0, "ppl": math.exp(3.0), "tokens": 40},
+        "group_2": {"loss": 3.4, "ppl": math.exp(3.4), "tokens": 40},
+        "group_3": {"loss": 3.8, "ppl": math.exp(3.8), "tokens": 40},
+    }
+    raw_with_shared = {
+        "stage": "A4",
+        "mode": "sequential_aligned",
+        "seed": 0,
+        "task_order": ["task_1", "task_2", "task_3"],
+        "validation_scope": "fixed_held_out_groups",
+        "after_task": [final_eval],
+        "loss_matrix": [[2.9, 3.3, 3.9], [3.1, 3.0, 3.8], [3.0, 3.4, 3.8]],
+        "mean_forgetting": [None, 0.2, 0.25],
+        "mean_seen_loss": [2.9, 3.05, 3.4],
+        "backward_transfer_ce": -0.25,
+        "test": {"shared_test": {"loss": 2.35, "ppl": math.exp(2.35)}},
+    }
+    run_meta = {
+        "run_id": "a4-seq-shared",
+        "method": "a4",
+        "seed": 0,
+        "rank": 16,
+        "a4_data_mode": "sequential-aligned",
+        "a4_arm": "full",
+    }
+    rec = runner._result_record(raw_with_shared, run_meta)
+    rec["deployed_evaluation"] = {"domains": {}, "a4": {}}
+    # Must match shared_validation directly (neither mean of 4 nor mean of 3 groups).
+    assert rec["final_mean_loss"] == pytest.approx(2.1)
+    assert rec["final_mean_ppl"] == pytest.approx(8.5)
+    assert rec["domains"] == ["shared_validation", "group_1", "group_2", "group_3"]
+    assert rec["after_task"] == [final_eval]
+    assert rec["loss_matrix"] == raw_with_shared["loss_matrix"]
+    assert rec["mean_forgetting"] == pytest.approx(0.25)
+    assert rec["mean_seen_loss"] == pytest.approx(3.4)
+    assert rec["backward_transfer_ce"] == pytest.approx(-0.25)
+    assert rec["final_test_mean_loss"] == pytest.approx(2.35)
+    assert rec["final_test_mean_ppl"] == pytest.approx(math.exp(2.35))
+
+    # If shared_validation omits ppl, fall back to exp(shared_validation.loss).
+    raw_no_ppl = {
+        **raw_with_shared,
+        "after_task": [
+            {**final_eval, "shared_validation": {"loss": 2.1, "tokens": 100}}
+        ],
+    }
+    rec_no_ppl = runner._result_record(raw_no_ppl, run_meta)
+    assert rec_no_ppl["final_mean_loss"] == pytest.approx(2.1)
+    assert rec_no_ppl["final_mean_ppl"] == pytest.approx(math.exp(2.1))
+
+    # Non-finite shared_validation loss yields N/A (must not fall back to group mean).
+    raw_nan_shared = {
+        **raw_with_shared,
+        "after_task": [
+            {
+                **final_eval,
+                "shared_validation": {"loss": float("nan"), "ppl": float("nan")},
+            }
+        ],
+    }
+    rec_nan = runner._result_record(raw_nan_shared, run_meta)
+    rec_nan["deployed_evaluation"] = {"domains": {}, "a4": {}}
+    assert rec_nan["final_mean_loss"] is None
+    assert rec_nan["final_mean_ppl"] is None
+    assert metric_values_for_record(rec_nan, "validation_loss", 16) == []
+    assert metric_values_for_record(rec_nan, "perplexity", 16) == []
+
+    # Without shared_validation (e.g. runtime_sequential or group-only eval), keep averaging.
+    raw_no_shared = {
+        **raw_with_shared,
+        "mode": "runtime_sequential",
+        "after_task": [
+            {
+                "group_1": {"loss": 3.0, "ppl": math.exp(3.0)},
+                "group_2": {"loss": 3.4, "ppl": math.exp(3.4)},
+                "group_3": {"loss": 3.8, "ppl": math.exp(3.8)},
+            }
+        ],
+    }
+    rec_no_shared = runner._result_record(
+        raw_no_shared, {**run_meta, "a4_data_mode": "runtime"}
+    )
+    assert rec_no_shared["final_mean_loss"] == pytest.approx(3.4)
+    assert rec_no_shared["final_mean_ppl"] == pytest.approx(math.exp(3.4))

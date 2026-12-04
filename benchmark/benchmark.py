@@ -2818,7 +2818,35 @@ def _result_record(raw: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
                 _mean_finite([mean_seen]) if not isinstance(mean_seen, list) else None
             )
         )
-        validation_loss = _mean_finite([row.get("loss") for row in validation.values()])
+        shared_entry = validation.get("shared_validation") if sequential else None
+        if isinstance(shared_entry, Mapping) or (
+            sequential and "shared_validation" in validation
+        ):
+            validation_loss = (
+                _mean_finite([shared_entry.get("loss")])
+                if isinstance(shared_entry, Mapping)
+                else None
+            )
+            if validation_loss is None:
+                validation_ppl = None
+            else:
+                shared_ppl = (
+                    _mean_finite([shared_entry.get("ppl")])
+                    if isinstance(shared_entry, Mapping)
+                    else None
+                )
+                validation_ppl = (
+                    shared_ppl if shared_ppl is not None else math.exp(validation_loss)
+                )
+        else:
+            validation_loss = _mean_finite(
+                [row.get("loss") for row in validation.values()]
+            )
+            validation_ppl = (
+                math.exp(validation_loss)
+                if sequential and validation_loss is not None
+                else validation.get("a4", {}).get("ppl")
+            )
         test_loss = _mean_finite([row.get("loss") for row in test.values()])
         backward_transfer = _mean_finite([raw.get("backward_transfer_ce")])
         if backward_transfer is None and sequential:
@@ -2843,11 +2871,7 @@ def _result_record(raw: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
             "condition_sha256": run.get("condition_sha256"),
             "domains": list(validation),
             "final_mean_loss": validation_loss,
-            "final_mean_ppl": (
-                math.exp(validation_loss)
-                if sequential and validation_loss is not None
-                else validation.get("a4", {}).get("ppl")
-            ),
+            "final_mean_ppl": validation_ppl,
             "final_test_mean_loss": test_loss,
             "final_test_mean_ppl": (
                 math.exp(test_loss)

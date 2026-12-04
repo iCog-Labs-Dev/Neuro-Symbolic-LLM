@@ -188,14 +188,18 @@ Standalone exploratory A4 keeps the latest-checkpoint fallback.
   `--a4-task-eval-sources`), launching `run_stage_a4.py` to emit
   `mode="sequential_aligned"` in `results.json` along with per-task `task_metrics`,
   continual CE/PPL matrices, backward transfer, and `mean_seen_loss` when distinct
-  task validation splits are available.
+  task validation splits are available. When `after_task[-1]` includes
+  `shared_validation`, overall `Validation loss` and `Perplexity` read directly from
+  `shared_validation` (reporting N/A if non-finite rather than falling back to group
+  means so overlapping partitions are not double-counted), while continual-learning
+  metrics stay built from the three held-out groups only; test CE/PPL reads `shared_test`.
 
 The shared metric inventory is:
 
 | Metric | A4 evidence | A1/A2/A3 |
 |---|---|---|
-| Validation loss, perplexity | Aligned `validation` or sequential `after_task` (`runtime_sequential` / `sequential_aligned`) in `results.json` | Computed by the shared evaluator |
-| Held-out test loss, perplexity | Aligned `test` with `--test-sources`, or sequential runtime/aligned test splits | Computed by the shared evaluator |
+| Validation loss, perplexity | Aligned `validation`, `after_task[-1]["shared_validation"]` when present (N/A if non-finite), or mean across per-task sequential `after_task[-1]` entries when `shared_validation` is absent | Computed by the shared evaluator |
+| Held-out test loss, perplexity | Aligned `test` with `--test-sources`, or sequential runtime/aligned `test` splits (`shared_test`) | Computed by the shared evaluator |
 | Validation-loss forgetting | Sequential evaluation on distinct task validation sets (`higher_is_better=False`) | Shared runner output |
 | Backward transfer (CE) | Mean `L[j, j] - L[T-1, j]` in `results.json` or from sequential `loss_matrix` | Computed from saved sequential `loss_matrix` in `benchmark.py` (when `T >= 2` and non-shared) |
 | Mean seen loss | `sequential_aligned` `results.json["mean_seen_loss"]` when task validation splits exist; N/A with reason on shared ROCStories validation or `runtime_sequential` | Not in A4 Run Evidence |
