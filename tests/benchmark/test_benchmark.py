@@ -2676,3 +2676,56 @@ def test_backward_transfer_incomplete_matrix_returns_na_with_reason(
         "Backward transfer (CE): loss matrix incomplete: missing evaluation for task t_alpha"
         in report_md
     )
+
+
+def test_a4_materialize_keeps_original_config_and_a1_a3_unchanged(
+    tmp_path: Path,
+) -> None:
+    from stages.stage_A.a4.config import load_config as load_a4_config
+
+    bank: dict[str, Any] = {
+        "a4_data_mode": "runtime",
+        "a4_retrieval_backend": "tcp",
+    }
+    for field in runner.A4_BANK_FIELDS:
+        path = tmp_path / field
+        path.write_text("bank", encoding="utf-8")
+        bank[field] = str(path)
+
+    a4_spec = expand_specs(
+        tmp_path,
+        seeds=[0],
+        methods=["a4"],
+        k_values=[1],
+        rank_values=[16],
+        a4_inputs=bank,
+    )[0]
+    materialized = runner._materialize(a4_spec, tmp_path / "out", epochs=None)
+    raw = yaml.safe_load(materialized.read_text(encoding="utf-8"))
+    assert set(raw) == {"residual_config", "training", "objective", "retrieval"}
+    assert set(raw["training"]) == {"learning_rate"}
+    loaded = load_a4_config(materialized)
+    assert loaded.training.learning_rate == pytest.approx(
+        raw["training"]["learning_rate"]
+    )
+
+    # A1-A3 materialization still matches the shared _load_stage_config path byte-for-byte.
+    for method in ("a1", "a2", "a3"):
+        spec = expand_specs(
+            tmp_path,
+            seeds=[2],
+            methods=[method],
+            k_values=[4],
+            rank_values=[8],
+        )[0]
+        actual_bytes = runner._materialize(
+            spec, tmp_path / f"actual_{method}", epochs=3
+        ).read_bytes()
+        expected = runner._load_stage_config(Path(spec.config))
+        runner._set_seed(expected, spec.method, spec.seed)
+        runner._set_rank(expected, spec.rank)
+        runner._set_epochs(expected, 3)
+        runner._set_protocol(expected, spec.protocol)
+        runner._set_method_variant(expected, spec)
+        expected_bytes = yaml.safe_dump(expected, sort_keys=False).encode("utf-8")
+        assert actual_bytes == expected_bytes

@@ -1791,8 +1791,8 @@ def expand_specs(
 
 def _materialize(spec: RunSpec, root: Path, epochs: int | None) -> Path:
     source = Path(spec.config)
-    config = _load_stage_config(source)
     if spec.method == "a4":
+        config = yaml.safe_load(source.read_text(encoding="utf-8")) or {}
         inherited = (
             Path(spec.a4_warm_start).resolve().parents[1] / "config.yaml"
             if spec.a4_warm_start
@@ -1800,6 +1800,7 @@ def _materialize(spec: RunSpec, root: Path, epochs: int | None) -> Path:
         )
         config["residual_config"] = str(inherited.resolve(strict=True))
     else:
+        config = _load_stage_config(source)
         _set_seed(config, spec.method, spec.seed)
         _set_rank(config, spec.rank)
         _set_epochs(config, epochs)
