@@ -60,6 +60,7 @@ implemented measurements, not claims that a model run has succeeded.
 | External | Held-out test loss | Mean task test CE from runner results; test split is distinct from validation. |
 | External | Held-out test perplexity | Exponential of mean task test CE. |
 | External | Validation-loss forgetting | Shared runner's final mean validation-loss forgetting. |
+| External | Backward transfer (CE) | Mean `L[j, j] - L[T-1, j]` across sequential tasks with distinct validation splits (`T >= 2`); N/A on shared validation, joint, or single-task runs. |
 | External | On-domain KL drift | Final checkpoint versus frozen base on loader-provided held-out test batches. |
 | External | Token accuracy | Correct next-token predictions using the shared masked-token formula on test batches. |
 | External | Calibration ECE | Shared calibration bins pooled over test batches within each dataset. |
@@ -70,6 +71,12 @@ implemented measurements, not claims that a model run has succeeded.
 | Internal | Capacity sensitivity delta recall @8 | Range of implemented A4 capacity-control positive macro recall values at depth 8; N/A when controls are absent. |
 | Internal | A4 latency means and p95 | A4 latency contract values for step, CPU index, communication, transfer-only copy, full bridge p95, and communication p95. |
 | External | A4 retrieval precision and recall @1/@4/@8/@16 | A4 positive-only macro/micro precision and recall at the listed depths; A1-A3 are N/A. |
+| A4 Run Evidence | Mean seen loss | Final mean seen validation CE from `sequential_aligned` `results.json["mean_seen_loss"]` when distinct task validation splits exist; N/A on shared validation or `runtime_sequential`. |
+| A4 Run Evidence | Key loss, Value loss | Per-task and final mean `key`/`value` alignment losses from `sequential_aligned` `results.json["task_metrics"]`; N/A in `runtime_sequential` (CE-only). |
+| A4 Run Evidence | Gradient norms | Mean and max of `gradient_norm` and `*_grad_norm` logged on `train` events in `metrics.jsonl`. |
+| A4 Run Evidence | Training step mean | Per-step `mean_step_time` (s for A1-A3) and `training_step_mean_ms` (ms for A4) in `REPORT.md`, A4 Run Evidence, and `metrics.json` (`N/A` with reason when omitted). |
+| A4 Run Evidence | Run wall time (includes evaluation and checkpointing) | Subprocess wall-clock duration timed by `train_manifest` (includes runner evaluation and checkpointing, not pure step time). |
+| A4 Run Evidence | Non-finite updates | A4 aborts on the first non-finite value; reports `0` for completed runs and counts failed/aborted runs separately. |
 
 Missing measurements are N/A with reasons. Checkpoint metrics are aggregated
 across dataset values in report tables. Token accuracy is a language-model measure,
@@ -132,10 +139,13 @@ An uploaded Markdown report by itself cannot reconstruct checkpoint metrics.
 Do not run `plan` or `train` to refresh completed runs. Summary/visualization
 alone also cannot repair an old evaluation.json; run checkpoint `eval` first.
 
-Smoke and headline profiles have one rank (16), so compressibility is explicitly
-N/A. Pass `--ranks 4 16` or a wider sweep to measure it. The full profile uses
-ranks 1, 2, 4, 8, 16, 32, 64, but also requests named heldout and commutator
-protocols: supply their names or use `--protocols sequential joint`. Rank
+Smoke, headline and full profiles default to ranks `(4, 8, 16)` through
+`DEFAULT_RANKS`. Use `--ranks` to override the sweep. Compressibility requires
+at least two matched ranks and a sufficiently positive reference improvement;
+otherwise it remains N/A. The full profile also requests named heldout and
+commutator protocols: supply their task names or use
+`--protocols sequential joint`. Rank comparisons match method, seed, K,
+protocol, realized order, held-out set and runtime data fingerprint.
 
 ## A4 integration and metric evidence
 
@@ -174,16 +184,30 @@ Standalone exploratory A4 keeps the latest-checkpoint fallback.
   and perplexity before training and after each task. For separate datasets
   with distinct task validation sets, the report includes the loss matrix and
   CE backward transfer, where positive values indicate improvement.
-- **Sequential aligned** requires a validated mapping between runtime tasks
-  and alignment labels before it can produce benchmark results.
+- **Sequential aligned** uses `--a4-data-mode sequential-aligned` (with optional
+  `--a4-task-eval-sources`), launching `run_stage_a4.py` to emit
+  `mode="sequential_aligned"` in `results.json` along with per-task `task_metrics`,
+  continual CE/PPL matrices, backward transfer, and `mean_seen_loss` when distinct
+  task validation splits are available. When `after_task[-1]` includes
+  `shared_validation`, overall `Validation loss` and `Perplexity` read directly from
+  `shared_validation` (reporting N/A if non-finite rather than falling back to group
+  means so overlapping partitions are not double-counted), while continual-learning
+  metrics stay built from the three held-out groups only; test CE/PPL reads `shared_test`.
 
 The shared metric inventory is:
 
 | Metric | A4 evidence | A1/A2/A3 |
 |---|---|---|
-| Validation loss, perplexity | Aligned `validation` or sequential `after_task` in `results.json` | Computed by the shared evaluator |
-| Held-out test loss, perplexity | Aligned `test` with `--test-sources`, or sequential runtime test splits | Computed by the shared evaluator |
-| Validation-loss forgetting | Sequential evaluation on distinct task validation sets | Shared runner output |
+| Validation loss, perplexity | Aligned `validation`, `after_task[-1]["shared_validation"]` when present (N/A if non-finite), or mean across per-task sequential `after_task[-1]` entries when `shared_validation` is absent | Computed by the shared evaluator |
+| Held-out test loss, perplexity | Aligned `test` with `--test-sources`, or sequential runtime/aligned `test` splits (`shared_test`) | Computed by the shared evaluator |
+| Validation-loss forgetting | Sequential evaluation on distinct task validation sets (`higher_is_better=False`) | Shared runner output |
+| Backward transfer (CE) | Mean `L[j, j] - L[T-1, j]` in `results.json` or from sequential `loss_matrix` | Computed from saved sequential `loss_matrix` in `benchmark.py` (when `T >= 2` and non-shared) |
+| Mean seen loss | `sequential_aligned` `results.json["mean_seen_loss"]` when task validation splits exist; N/A with reason on shared ROCStories validation or `runtime_sequential` | Not in A4 Run Evidence |
+| Key loss, Value loss | Per-task and final means from `sequential_aligned` `results.json["task_metrics"][task]["mean_per_update"]`; N/A with reason in `runtime_sequential` (CE-only) | N/A: continuous residual stages |
+| Gradient norms (mean / max) | Mean and max of `gradient_norm` and `*_grad_norm` across `train` events in `metrics.jsonl` | Not in A4 detail table |
+| Training step mean (`mean_step_time` / `training_step_mean_ms`) | Reported in ms in `REPORT.md`, A4 Run Evidence, and `metrics.json` when emitted by the A4 runner; N/A with reason otherwise | Reported in seconds (`mean_step_time`) in `REPORT.md` (`## Training step time`) and `metrics.json` |
+| Run wall time (includes evaluation and checkpointing) | Runner subprocess wall-clock time measured by `train_manifest` (includes evaluation and checkpointing, not pure training step time) | Measured identically by `train_manifest` when run through benchmark |
+| Non-finite updates | Reported as `0` for completed runs because the A4 trainer aborts on the first non-finite value; failed/aborted runs are counted separately | Not tracked as A4 counter |
 | On-domain KL drift, token accuracy | Measured from `metrics/a4` representation reports on source-disjoint probe windows (`kl_base_to_model`, `next_token_accuracy`) | Shared evaluator |
 | Calibration ECE | N/A: A4 representation probes do not emit calibration bins | Shared evaluator |
 | Residual compressibility, task-gradient conflict, ablation metrics | N/A: A4 has no shared A1-A3 task/rank sweep or ablation protocol | Shared evaluator |
@@ -192,12 +216,16 @@ The shared metric inventory is:
 A4-specific retrieval, representation, and latency measurements remain the
 real outputs of `metrics/a4` and are included as columns in the existing
 Internal/External comparison tables when their completed `result.json` artifacts
-are present. Other implemented values (hit rate, MRR, key alignment NLL, value
-squared error, writeback ratios, and ANN exact-ID agreement) appear only in the
-A4 stage-specific report. A1-A3 show N/A for A4-only metrics with explicit
+are present. Other implemented values (hit rate @8, MRR @8, key loss, value loss,
+key alignment NLL, value squared error, writeback ratios, ANN exact-ID agreement,
+gradient norm mean/max, run wall time, and non-finite update accounting) appear
+in the A4 stage-specific report under `A4 Run Evidence` (with `Mean seen loss`
+next to backward transfer). A1-A3 show N/A for A4-only metrics with explicit
 reasons. Values are aggregated only from recorded A4 result artifacts; they are
-not recomputed or approximated. Missing optional diagnostic artifacts render as
-N/A with their reason; no missing value is converted to `None`, `NaN`, or a
+not recomputed or approximated. Missing optional diagnostic or sequential metrics
+(including step time, latency, key/value loss, and mean seen loss when absent in
+`runtime_sequential`) render as N/A with their reason in the evidence N/A column
+and A4 detail table; no missing value is converted to `None`, `NaN`, or a
 fabricated aggregate.
 
 Example (replace paths with real, source-disjoint artifacts):
@@ -222,11 +250,9 @@ Use source-disjoint held-out documents with independently verified template IDs.
 Optionally add `--a4-skip-latency` or `--a4-native-library PATH`. Diagnostics
 are written outside immutable A4 run directories under
 `<output-dir>/a4_post_eval/<run_id>/`; individual failures are recorded as N/A
-and do not fail the benchmark.
-
-To supply protocol names, use `--protocols sequential joint`. Rank
-comparisons match method, seed, K, protocol, realized order, held-out set and
-runtime data fingerprint.
+and do not fail the benchmark. When the A4 MORK server is used, the benchmark
+defaults to `MORK_SERVER_URL` if set or `http://127.0.0.1:8000` (matching
+`docker-compose.yml` and `.env.example`); override per run with `--a4-mork-url URL`.
 
 ## Files and output ownership
 
@@ -257,8 +283,7 @@ commands or shell wrapper above to run the pipeline from a fresh checkout.
 
 ## Validation limits
 
-Planning and contract tests cover stories and separate sources. A real local
-smoke attempt cannot reach data loading because the Python environment lacks
-`optax`. Successful model training and ROCStories numeric results are therefore
-not claimed. Install the project training dependencies and run both source smoke
-profiles on the intended training host before accepting runtime performance.
+Planning and contract tests cover stories and separate sources. These checks
+do not establish successful model training or ROCStories numeric performance.
+Validate both runtime sources on the intended training host before drawing
+performance conclusions.
