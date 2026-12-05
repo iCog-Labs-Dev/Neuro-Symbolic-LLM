@@ -11,6 +11,10 @@ _NEGATION_RE = re.compile(r"\b(?:not|never|no|cannot)\b|n[’']t\b", re.IGNORECA
 _OBLIGATION_RE = re.compile(
     r"\b(?:shall|must|required|(?:has|have) to)\b", re.IGNORECASE
 )
+_PERMISSION_RE = re.compile(
+    r"\b(?:permitted|allowed|entitled to|(?:has|have) the right to)\b", re.IGNORECASE
+)
+_MAY_RE = re.compile(r"\bmay\b", re.IGNORECASE)
 _NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)*")
 
 
@@ -23,6 +27,17 @@ class SemanticFinding:
     # "modality", "entity_type", "missing_information"
     message: str  # one short sentence a model could act on
     score: float | None = None  # method confidence, if any
+
+def _expected_modality(evidence: str, factuality: str) -> tuple[str | None, bool]:
+    """Modality the evidence expresses, and whether that guess is weak."""
+    obliged = bool(_OBLIGATION_RE.search(evidence))
+    strong = bool(_PERMISSION_RE.search(evidence))
+    may = bool(_MAY_RE.search(evidence)) and factuality == "asserted"
+    if obliged == (strong or may):  # neither, or both: do not judge
+        return None, False
+    if obliged:
+        return "obligation", False
+    return "permission", not strong  # weak when only "may" decided it
 
 
 def check_text(result: SemanticParseResult) -> list[SemanticFinding]:
@@ -39,12 +54,14 @@ def check_text(result: SemanticParseResult) -> list[SemanticFinding]:
                     message="The evidence contains a negation but polarity is positive.",
                 )
             )
-        if assertion.modality != "obligation" and _OBLIGATION_RE.search(evidence):
+        expected, weak = _expected_modality(evidence, assertion.factuality)
+        if expected and assertion.modality != expected:
             findings.append(
                 SemanticFinding(
                     assertion_index=index,
                     category="modality",
-                    message=f"The evidence states an obligation but modality is {assertion.modality}.",
+                    message=f"The evidence expresses {expected} but modality is {assertion.modality}.",
+                    score=0.5 if weak else None,
                 )
             )
         evidence_numbers = set(_NUMBER_RE.findall(evidence))

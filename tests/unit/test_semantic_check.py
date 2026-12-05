@@ -5,12 +5,16 @@ from types import SimpleNamespace as NS
 from parser.semantic.semantic_check import check_text
 
 
-def _result(evidence_text, polarity="positive", modality="none", mention=None):
+def _result(
+    evidence_text, polarity="positive", modality="none", mention=None,
+    factuality="asserted",
+):
     entities = [NS(id="e1", mention=NS(text=mention))] if mention else []
     arguments = [NS(entity_id="e1", role="measure")] if mention else []
     assertion = NS(
         polarity=polarity,
         modality=modality,
+        factuality=factuality,
         arguments=arguments,
         evidence=[NS(text=evidence_text)],
     )
@@ -54,3 +58,37 @@ def test_number_present_in_evidence_is_fine() -> None:
 def test_obligation_word_with_modality_permission_is_flagged() -> None:
     findings = check_text(_result("The Supplier shall deliver the Goods", modality="permission"))
     assert [(f.assertion_index, f.category) for f in findings] == [(0, "modality")]
+def test_permission_word_with_modality_none_is_flagged():
+    findings = check_text(_result("The Buyer is permitted to cancel"))
+    assert [(f.assertion_index, f.category) for f in findings] == [(0, "modality")]
+
+
+def test_permission_word_with_obligation_is_flagged():
+    assert check_text(_result("The Buyer is allowed to cancel", modality="obligation"))
+
+
+def test_permission_word_with_permission_is_fine():
+    assert check_text(_result("The Buyer is permitted to cancel", modality="permission")) == []
+
+
+def test_may_asserted_with_none_is_flagged():
+    assert check_text(_result("The Buyer may cancel"))
+
+
+def test_may_speculative_is_skipped():
+    assert check_text(_result("It may rain", factuality="speculative")) == []
+
+
+def test_can_is_never_permission():
+    assert check_text(_result("A bird can fly")) == []
+
+
+def test_both_words_are_not_judged():
+    assert check_text(_result("The Buyer shall pay and may cancel")) == []
+
+    
+def test_may_finding_is_weak_but_permitted_is_not():
+    weak = check_text(_result("The Buyer may cancel"))
+    strong = check_text(_result("The Buyer is permitted to cancel"))
+    assert weak[0].score == 0.5
+    assert strong[0].score is None
