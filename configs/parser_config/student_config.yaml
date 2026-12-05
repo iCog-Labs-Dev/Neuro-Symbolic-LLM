@@ -20,6 +20,11 @@ training:
   lr_scheduler: cosine
   bf16: true
   seed: 42
+  # auto | single | ddp | fsdp (auto picks from the GPUs and the method)
+  parallel: auto
+  # Resume points; 0 disables a trigger.
+  checkpoint_every_updates: 50
+  checkpoint_every_minutes: 30
 
 lora:
   r: 16

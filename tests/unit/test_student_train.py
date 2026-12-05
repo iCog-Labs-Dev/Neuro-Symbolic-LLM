@@ -384,3 +384,52 @@ def test_load_pairs_preserves_utf8_with_a_non_utf8_system_default(
     monkeypatch.setattr(training, "open", system_default_open, raising=False)
 
     assert training.load_pairs(str(path)) == [example]
+
+
+def test_out_of_memory_keeps_last_update_and_explains_fix(
+    run_training, monkeypatch, tmp_path
+):
+    from parser.student import checkpoint
+
+    original_step = training.standard_causal_lm_step
+    calls = []
+
+    def step_until_oom(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 4:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+        return original_step(*args, **kwargs)
+
+    monkeypatch.setattr(training, "standard_causal_lm_step", step_until_oom)
+    with pytest.raises(RuntimeError, match="GPU out of memory at epoch 1, batch 4"):
+        run_training(gradient_accumulation_steps=2)
+
+    state = torch.load(
+        checkpoint.checkpoint_directory(tmp_path) / "trainer_state.pt",
+        weights_only=False,
+    )
+    # Batches 3 and 4 form the unfinished update; the state is after update 1.
+    assert state["progress"] == {
+        "epoch": 0,
+        "micro_batches_done": 2,
+        "updates_done": 1,
+    }
+
+
+def test_multiple_gpus_launch_one_process_each(run_training, monkeypatch):
+    from parser.student import distributed
+
+    launched = []
+    monkeypatch.setattr(distributed, "processes_to_launch", lambda requested: 2)
+    monkeypatch.setattr(
+        distributed, "launch", lambda count, arguments: launched.append(arguments)
+    )
+    output = training.train(
+        train_file="train.jsonl", val_file="val.jsonl", method="lora", resume=False
+    )
+    (arguments,) = launched
+    assert arguments[arguments.index("--method") + 1] == "lora"
+    assert arguments[arguments.index("--parallel") + 1] == "auto"
+    assert arguments[arguments.index("--val-file") + 1] == "val.jsonl"
+    assert arguments[arguments.index("--output-dir") + 1] == output
+    assert "--no-resume" in arguments
