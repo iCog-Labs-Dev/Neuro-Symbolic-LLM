@@ -2,7 +2,7 @@
 
 from types import SimpleNamespace as NS
 
-from parser.semantic.semantic_check import check_text
+from parser.semantic.semantic_check import check_embedding, check_text
 
 
 def _result(
@@ -12,6 +12,8 @@ def _result(
     entities = [NS(id="e1", mention=NS(text=mention))] if mention else []
     arguments = [NS(entity_id="e1", role="measure")] if mention else []
     assertion = NS(
+        predicate="Evaluation",
+        relation="sit",
         polarity=polarity,
         modality=modality,
         factuality=factuality,
@@ -104,3 +106,16 @@ def test_mention_in_evidence_is_fine():
 
 def test_small_spelling_difference_is_fine():
     assert check_text(_result("the organization pays", mention="organisation")) == []
+
+
+def _fake_encode(texts):
+    return [[1.0, 0.0] if "cat" in t else [0.0, 1.0] for t in texts]
+
+
+def test_embedding_far_from_evidence_is_flagged():
+    findings = check_embedding(_result("a dog barked", mention="cat"), _fake_encode)
+    assert [(f.assertion_index, f.category) for f in findings] == [(0, "unsupported")]
+
+
+def test_embedding_close_to_evidence_is_fine():
+    assert check_embedding(_result("the cat sat", mention="cat"), _fake_encode) == []
