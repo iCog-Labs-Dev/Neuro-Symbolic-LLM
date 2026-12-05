@@ -21,6 +21,11 @@ class SemanticFinding:
     score: float | None = None  # method confidence, if any
 
 
+_OBLIGATION_RE = re.compile(
+    r"\b(?:shall|must|required|(?:has|have) to)\b", re.IGNORECASE
+)
+
+
 def check_text(result: SemanticParseResult) -> list[SemanticFinding]:
     """Cheap text checks of each assertion against its own evidence."""
     findings: list[SemanticFinding] = []
@@ -32,6 +37,14 @@ def check_text(result: SemanticParseResult) -> list[SemanticFinding]:
                     assertion_index=index,
                     category="polarity",
                     message="The evidence contains a negation but polarity is positive.",
+                )
+            )
+        if assertion.modality == "none" and _OBLIGATION_RE.search(evidence):
+            findings.append(
+                SemanticFinding(
+                    assertion_index=index,
+                    category="modality",
+                    message="The evidence states an obligation but modality is none.",
                 )
             )
     return findings
