@@ -8,6 +8,10 @@ from dataclasses import dataclass
 from parser.semantic.schema import SemanticParseResult
 
 _NEGATION_RE = re.compile(r"\b(?:not|never|no|cannot)\b|n[’']t\b", re.IGNORECASE)
+_OBLIGATION_RE = re.compile(
+    r"\b(?:shall|must|required|(?:has|have) to)\b", re.IGNORECASE
+)
+_NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)*")
 
 
 @dataclass(frozen=True)
@@ -21,14 +25,10 @@ class SemanticFinding:
     score: float | None = None  # method confidence, if any
 
 
-_OBLIGATION_RE = re.compile(
-    r"\b(?:shall|must|required|(?:has|have) to)\b", re.IGNORECASE
-)
-
-
 def check_text(result: SemanticParseResult) -> list[SemanticFinding]:
     """Cheap text checks of each assertion against its own evidence."""
     findings: list[SemanticFinding] = []
+    entities = {entity.id: entity for entity in result.extraction.entities}
     for index, assertion in enumerate(result.extraction.assertions):
         evidence = " ".join(quote.text for quote in assertion.evidence)
         if assertion.polarity == "positive" and _NEGATION_RE.search(evidence):
@@ -39,14 +39,27 @@ def check_text(result: SemanticParseResult) -> list[SemanticFinding]:
                     message="The evidence contains a negation but polarity is positive.",
                 )
             )
-        if assertion.modality == "none" and _OBLIGATION_RE.search(evidence):
+        if assertion.modality != "obligation" and _OBLIGATION_RE.search(evidence):
             findings.append(
                 SemanticFinding(
                     assertion_index=index,
                     category="modality",
-                    message="The evidence states an obligation but modality is none.",
+                    message=f"The evidence states an obligation but modality is {assertion.modality}.",
                 )
             )
+        evidence_numbers = set(_NUMBER_RE.findall(evidence))
+        for argument in assertion.arguments:
+            entity = entities.get(argument.entity_id)
+            mention = entity.mention.text if entity and entity.mention else ""
+            for number in _NUMBER_RE.findall(mention):
+                if number not in evidence_numbers:
+                    findings.append(
+                        SemanticFinding(
+                            assertion_index=index,
+                            category="unsupported",
+                            message=f"The number {number} is not in the evidence.",
+                        )
+                    )
     return findings
 
 

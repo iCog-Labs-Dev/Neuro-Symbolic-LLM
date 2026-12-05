@@ -5,9 +5,16 @@ from types import SimpleNamespace as NS
 from parser.semantic.semantic_check import check_text
 
 
-def _result(evidence_text: str, polarity: str = "positive", modality: str = "none") -> NS:
-    assertion = NS(polarity=polarity, modality=modality, evidence=[NS(text=evidence_text)])
-    return NS(extraction=NS(assertions=[assertion]))
+def _result(evidence_text, polarity="positive", modality="none", mention=None):
+    entities = [NS(id="e1", mention=NS(text=mention))] if mention else []
+    arguments = [NS(entity_id="e1", role="measure")] if mention else []
+    assertion = NS(
+        polarity=polarity,
+        modality=modality,
+        arguments=arguments,
+        evidence=[NS(text=evidence_text)],
+    )
+    return NS(extraction=NS(entities=entities, assertions=[assertion]))
 
 
 def test_negation_with_positive_polarity_is_flagged() -> None:
@@ -35,3 +42,15 @@ def test_obligation_word_with_modality_none_is_flagged() -> None:
 
 def test_obligation_word_with_modality_obligation_is_fine() -> None:
     assert check_text(_result("The Supplier shall deliver the Goods", modality="obligation")) == []
+
+
+def test_number_missing_from_evidence_is_flagged() -> None:
+    findings = check_text(_result("The parcel weighs 7 kg", mention="5 kg"))
+    assert [(f.assertion_index, f.category) for f in findings] == [(0, "unsupported")]
+
+
+def test_number_present_in_evidence_is_fine() -> None:
+    assert check_text(_result("The parcel weighs 5 kg", mention="5 kg")) == []
+def test_obligation_word_with_modality_permission_is_flagged() -> None:
+    findings = check_text(_result("The Supplier shall deliver the Goods", modality="permission"))
+    assert [(f.assertion_index, f.category) for f in findings] == [(0, "modality")]
