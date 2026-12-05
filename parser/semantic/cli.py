@@ -78,6 +78,13 @@ def add_document_export_arguments(arguments: argparse.ArgumentParser) -> None:
         help="render asserted-only MeTTa in the sidecar; parse results remain complete",
     )
     arguments.add_argument(
+        "--semantic-check",
+        choices=("off", "text", "embedding", "nli"),
+        default="off",
+        help="check accepted assertions against their evidence and write "
+        "findings to the metadata sidecar (default: off)",
+    )
+    arguments.add_argument(
         "--resume", action="store_true", help="resume a matching interrupted export"
     )
     arguments.add_argument(

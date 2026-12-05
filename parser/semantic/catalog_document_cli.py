@@ -62,6 +62,7 @@ def run_export(arguments: argparse.Namespace) -> int:
             metadata_output=getattr(arguments, "metadata_output", None),
             include_metta=getattr(arguments, "include_metta", False),
             asserted_only=getattr(arguments, "asserted_only", False),
+            semantic_check=getattr(arguments, "semantic_check", "off"),
             resume=getattr(arguments, "resume", False),
             progress_every=getattr(arguments, "progress_every", 100),
         )

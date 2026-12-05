@@ -192,6 +192,22 @@ def check_nli(
     return findings
 
 
-def check_meaning(result: SemanticParseResult) -> list[SemanticFinding]:
+METHODS = ("off", "text", "embedding", "nli")
+
+
+def check_meaning(
+    result: SemanticParseResult, method: str = "text"
+) -> list[SemanticFinding]:
     """Return findings for assertions that do not match the text."""
-    return check_text(result)
+    if method == "off":
+        return []
+    checks = {"text": check_text, "embedding": check_embedding, "nli": check_nli}
+    if method not in checks:
+        raise ValueError(f"Unknown semantic check {method!r}; use one of {METHODS}")
+    try:
+        return checks[method](result)
+    except ImportError as error:
+        raise ValueError(
+            f'The "{method}" check needs sentence-transformers: '
+            'pip install -e ".[semantic-check]"'
+        ) from error

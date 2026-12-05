@@ -132,3 +132,25 @@ def test_nli_contradiction_is_flagged():
 
 def test_nli_entailment_is_fine():
     assert check_nli(_result("a dog barked", mention="dog"), _fake_nli) == []
+
+
+def test_check_meaning_off_returns_nothing():
+    from parser.semantic.semantic_check import check_meaning
+
+    assert check_meaning(_result("Nora did not open the gate"), "off") == []
+
+
+def test_check_meaning_default_is_text():
+    from parser.semantic.semantic_check import check_meaning
+
+    findings = check_meaning(_result("Nora did not open the gate"))
+    assert [f.category for f in findings] == ["polarity"]
+
+
+def test_check_meaning_unknown_method_raises():
+    import pytest
+
+    from parser.semantic.semantic_check import check_meaning
+
+    with pytest.raises(ValueError):
+        check_meaning(_result("Nora sang"), "bogus")

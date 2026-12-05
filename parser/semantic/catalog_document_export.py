@@ -108,6 +108,7 @@ def export_catalog_documents(
     metadata_output: str | Path | None = None,
     include_metta: bool = False,
     asserted_only: bool = False,
+    semantic_check: str = "off",
     resume: bool = False,
     progress_every: int = 100,
 ) -> ExportResult:
@@ -116,6 +117,10 @@ def export_catalog_documents(
 
     if progress_every < 1:
         raise ValueError("progress_every must be positive")
+    from parser.semantic.semantic_check import METHODS
+
+    if semantic_check not in METHODS:
+        raise ValueError(f"semantic_check must be one of {METHODS}")
     source, accepted, rejected = (
         Path(input_path),
         Path(output_path),
@@ -170,6 +175,8 @@ def export_catalog_documents(
         "include_metta": include_metta,
         "asserted_only": asserted_only,
     }
+    if semantic_check != "off":
+        identity["semantic_check"] = semantic_check
     state: dict[str, Any] = {
         "identity": identity,
         "line_number": 0,
@@ -329,6 +336,17 @@ def export_catalog_documents(
                                     metadata["metta_asserted_only"] = asserted_only
                                 except ValueError as error:
                                     metadata["rendering_error"] = str(error)
+                            if semantic_check != "off":
+                                from dataclasses import asdict
+
+                                from parser.semantic.semantic_check import (
+                                    check_meaning,
+                                )
+
+                                metadata["semantic_findings"] = [
+                                    asdict(finding)
+                                    for finding in check_meaning(result, semantic_check)
+                                ]
                             payloads = {
                                 "documents": result.model_dump_json(),
                                 "metadata": json.dumps(metadata, ensure_ascii=False),
