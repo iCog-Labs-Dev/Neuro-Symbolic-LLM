@@ -2,7 +2,7 @@
 
 from types import SimpleNamespace as NS
 
-from parser.semantic.semantic_check import check_embedding, check_text
+from parser.semantic.semantic_check import check_nli, check_embedding, check_text
 
 
 def _result(
@@ -119,3 +119,16 @@ def test_embedding_far_from_evidence_is_flagged():
 
 def test_embedding_close_to_evidence_is_fine():
     assert check_embedding(_result("the cat sat", mention="cat"), _fake_encode) == []
+
+
+def _fake_nli(pairs):
+    return [[5.0, 0.0, 0.0] if "cat" in h else [0.0, 5.0, 0.0] for _, h in pairs]
+
+
+def test_nli_contradiction_is_flagged():
+    findings = check_nli(_result("a dog barked", mention="cat"), _fake_nli)
+    assert [(f.assertion_index, f.category) for f in findings] == [(0, "unsupported")]
+
+
+def test_nli_entailment_is_fine():
+    assert check_nli(_result("a dog barked", mention="dog"), _fake_nli) == []

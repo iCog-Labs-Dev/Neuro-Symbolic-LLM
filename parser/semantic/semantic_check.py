@@ -154,6 +154,44 @@ def check_embedding(
     return findings
 
 
+_NLI = None
+
+
+def _default_nli(pairs: list[tuple[str, str]]):
+    """Score (evidence, assertion) pairs: [contradiction, entailment, neutral]."""
+    global _NLI
+    if _NLI is None:
+        from sentence_transformers import CrossEncoder
+
+        _NLI = CrossEncoder("cross-encoder/nli-deberta-v3-xsmall")
+    return _NLI.predict(pairs)
+
+
+def check_nli(
+    result: SemanticParseResult, predict=_default_nli
+) -> list[SemanticFinding]:
+    """Flag assertions that the evidence contradicts."""
+    assertions = result.extraction.assertions
+    if not assertions:
+        return []
+    entities = {entity.id: entity for entity in result.extraction.entities}
+    rendered = [_render(a, entities) for a in assertions]
+    evidence = [" ".join(q.text for q in a.evidence) for a in assertions]
+    scores = predict(list(zip(evidence, rendered)))
+    findings: list[SemanticFinding] = []
+    for index, row in enumerate(scores):
+        if max(range(3), key=lambda k: row[k]) == 0:  # contradiction
+            findings.append(
+                SemanticFinding(
+                    assertion_index=index,
+                    category="unsupported",
+                    message=f'The evidence contradicts "{rendered[index]}".',
+                    score=float(row[0]),
+                )
+            )
+    return findings
+
+
 def check_meaning(result: SemanticParseResult) -> list[SemanticFinding]:
     """Return findings for assertions that do not match the text."""
     return check_text(result)
