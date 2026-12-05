@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import re
-from difflib import SequenceMatcher
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 
 from parser.semantic.schema import SemanticParseResult
 
@@ -28,6 +28,7 @@ class SemanticFinding:
     # "modality", "entity_type", "missing_information"
     message: str  # one short sentence a model could act on
     score: float | None = None  # method confidence, if any
+
 
 def _expected_modality(evidence: str, factuality: str) -> tuple[str | None, bool]:
     """Modality the evidence expresses, and whether that guess is weak."""
@@ -83,7 +84,11 @@ def check_text(result: SemanticParseResult) -> list[SemanticFinding]:
         for argument in assertion.arguments:
             entity = entities.get(argument.entity_id)
             mention = entity.mention.text if entity and entity.mention else ""
-            if mention and not _NUMBER_RE.search(mention) and not _found(mention, evidence):
+            if (
+                mention
+                and not _NUMBER_RE.search(mention)
+                and not _found(mention, evidence)
+            ):
                 findings.append(
                     SemanticFinding(
                         assertion_index=index,
@@ -141,7 +146,7 @@ def check_embedding(
     findings: list[SemanticFinding] = []
     for index in range(len(assertions)):
         left, right = vectors[index], vectors[len(assertions) + index]
-        similarity = float(sum(x * y for x, y in zip(left, right)))
+        similarity = float(sum(x * y for x, y in zip(left, right, strict=True)))
         if similarity < threshold:
             findings.append(
                 SemanticFinding(
@@ -177,7 +182,7 @@ def check_nli(
     entities = {entity.id: entity for entity in result.extraction.entities}
     rendered = [_render(a, entities) for a in assertions]
     evidence = [" ".join(q.text for q in a.evidence) for a in assertions]
-    scores = predict(list(zip(evidence, rendered)))
+    scores = predict(list(zip(evidence, rendered, strict=True)))
     findings: list[SemanticFinding] = []
     for index, row in enumerate(scores):
         if max(range(3), key=lambda k: row[k]) == 0:  # contradiction

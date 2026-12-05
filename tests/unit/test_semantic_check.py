@@ -1,26 +1,35 @@
 """Tests for the semantic checker."""
 
-from types import SimpleNamespace as NS
+from types import SimpleNamespace
 
-from parser.semantic.semantic_check import check_nli, check_embedding, check_text
+from parser.semantic.semantic_check import check_embedding, check_nli, check_text
 
 
 def _result(
-    evidence_text, polarity="positive", modality="none", mention=None,
+    evidence_text,
+    polarity="positive",
+    modality="none",
+    mention=None,
     factuality="asserted",
 ):
-    entities = [NS(id="e1", mention=NS(text=mention))] if mention else []
-    arguments = [NS(entity_id="e1", role="measure")] if mention else []
-    assertion = NS(
+    entities = (
+        [SimpleNamespace(id="e1", mention=SimpleNamespace(text=mention))]
+        if mention
+        else []
+    )
+    arguments = [SimpleNamespace(entity_id="e1", role="measure")] if mention else []
+    assertion = SimpleNamespace(
         predicate="Evaluation",
         relation="sit",
         polarity=polarity,
         modality=modality,
         factuality=factuality,
         arguments=arguments,
-        evidence=[NS(text=evidence_text)],
+        evidence=[SimpleNamespace(text=evidence_text)],
     )
-    return NS(extraction=NS(entities=entities, assertions=[assertion]))
+    return SimpleNamespace(
+        extraction=SimpleNamespace(entities=entities, assertions=[assertion])
+    )
 
 
 def test_negation_with_positive_polarity_is_flagged() -> None:
@@ -42,12 +51,19 @@ def test_contraction_is_flagged() -> None:
 
 
 def test_obligation_word_with_modality_none_is_flagged() -> None:
-    findings = check_text(_result("The Supplier shall deliver the Goods", modality="none"))
+    findings = check_text(
+        _result("The Supplier shall deliver the Goods", modality="none")
+    )
     assert [(f.assertion_index, f.category) for f in findings] == [(0, "modality")]
 
 
 def test_obligation_word_with_modality_obligation_is_fine() -> None:
-    assert check_text(_result("The Supplier shall deliver the Goods", modality="obligation")) == []
+    assert (
+        check_text(
+            _result("The Supplier shall deliver the Goods", modality="obligation")
+        )
+        == []
+    )
 
 
 def test_number_missing_from_evidence_is_flagged() -> None:
@@ -57,9 +73,15 @@ def test_number_missing_from_evidence_is_flagged() -> None:
 
 def test_number_present_in_evidence_is_fine() -> None:
     assert check_text(_result("The parcel weighs 5 kg", mention="5 kg")) == []
+
+
 def test_obligation_word_with_modality_permission_is_flagged() -> None:
-    findings = check_text(_result("The Supplier shall deliver the Goods", modality="permission"))
+    findings = check_text(
+        _result("The Supplier shall deliver the Goods", modality="permission")
+    )
     assert [(f.assertion_index, f.category) for f in findings] == [(0, "modality")]
+
+
 def test_permission_word_with_modality_none_is_flagged():
     findings = check_text(_result("The Buyer is permitted to cancel"))
     assert [(f.assertion_index, f.category) for f in findings] == [(0, "modality")]
@@ -70,7 +92,10 @@ def test_permission_word_with_obligation_is_flagged():
 
 
 def test_permission_word_with_permission_is_fine():
-    assert check_text(_result("The Buyer is permitted to cancel", modality="permission")) == []
+    assert (
+        check_text(_result("The Buyer is permitted to cancel", modality="permission"))
+        == []
+    )
 
 
 def test_may_asserted_with_none_is_flagged():
@@ -88,12 +113,13 @@ def test_can_is_never_permission():
 def test_both_words_are_not_judged():
     assert check_text(_result("The Buyer shall pay and may cancel")) == []
 
-    
+
 def test_may_finding_is_weak_but_permitted_is_not():
     weak = check_text(_result("The Buyer may cancel"))
     strong = check_text(_result("The Buyer is permitted to cancel"))
     assert weak[0].score == 0.5
     assert strong[0].score is None
+
 
 def test_mention_missing_from_evidence_is_flagged():
     findings = check_text(_result("The cat sat", mention="dog"))
