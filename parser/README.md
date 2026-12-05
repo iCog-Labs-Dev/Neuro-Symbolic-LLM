@@ -212,6 +212,27 @@ python -m symbolic_pipeline --input data/results.jsonl --output data/documents.j
 
 Every command has `--help` for its options.
 
+## Semantic check
+
+The parser validates format only. An optional check compares each accepted
+assertion with its own evidence quote and writes the findings to the metadata
+sidecar (`<output-stem>.metadata.jsonl`, key `semantic_findings`).
+
+```bash
+python -m parser.semantic export-documents --input data/source.jsonl --output data/results.jsonl --semantic-check text
+```
+
+| Method | What it checks | Extra needed |
+| --- | --- | --- |
+| `off` (default) | Nothing; the export is unchanged | none |
+| `text` | Negation vs polarity, shall/must vs modality, permitted/allowed/may vs modality, numbers and mentions missing from the evidence | none |
+| `embedding` | Assertions far from their evidence (all-MiniLM-L6-v2) | `semantic-check` |
+| `nli` | Assertions the evidence contradicts (nli-deberta-v3-xsmall) | `semantic-check` |
+
+`embedding` and `nli` need `pip install -e ".[semantic-check]"`. Each finding
+has `assertion_index`, `category`, `message` and `score`. In Python:
+`check_meaning(result, "text")` from `parser.semantic.semantic_check`.
+
 ## Testing
 
 ```bash

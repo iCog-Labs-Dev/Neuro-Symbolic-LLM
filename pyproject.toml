@@ -70,6 +70,7 @@ openai = ["openai>=1.0"]
 anthropic = ["anthropic>=0.25"]
 gemini = ["google-genai>=2.0.0"]
 ollama = ["ollama>=0.4"]
+semantic-check = ["sentence-transformers>=3.0"]
 miner = [
     "hybrid-miner @ git+https://github.com/iCog-Labs-Dev/hybrid-miner.git@v0.1.1",
 ]
