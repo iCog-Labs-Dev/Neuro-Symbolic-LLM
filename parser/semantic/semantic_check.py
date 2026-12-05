@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from parser.semantic.schema import SemanticParseResult
+
+_NEGATION_RE = re.compile(r"\b(?:not|never|no|cannot)\b|n[’']t\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -18,6 +21,22 @@ class SemanticFinding:
     score: float | None = None  # method confidence, if any
 
 
+def check_text(result: SemanticParseResult) -> list[SemanticFinding]:
+    """Cheap text checks of each assertion against its own evidence."""
+    findings: list[SemanticFinding] = []
+    for index, assertion in enumerate(result.extraction.assertions):
+        evidence = " ".join(quote.text for quote in assertion.evidence)
+        if assertion.polarity == "positive" and _NEGATION_RE.search(evidence):
+            findings.append(
+                SemanticFinding(
+                    assertion_index=index,
+                    category="polarity",
+                    message="The evidence contains a negation but polarity is positive.",
+                )
+            )
+    return findings
+
+
 def check_meaning(result: SemanticParseResult) -> list[SemanticFinding]:
     """Return findings for assertions that do not match the text."""
-    return []
+    return check_text(result)
