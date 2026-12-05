@@ -14,7 +14,7 @@ from hybrid_miner.contracts.semantic_document import SemanticDocument
 
 from parser.ontology.catalog import load_ontology_catalog
 from parser.semantic import catalog_document_cli, cli, model_config
-from parser.semantic.backends import CallableBackend
+from parser.semantic.backends import CallableBackend, OutputTruncatedError
 from parser.semantic.catalog_document_export import export_catalog_documents
 from parser.semantic.catalog_student import validate_catalog_student_pair
 from parser.semantic.schema import SEMANTIC_CONTRACT_VERSION, SemanticParseResult
@@ -208,6 +208,46 @@ def test_backend_failure_stops_export_without_partial_output(tmp_path: Path) -> 
     assert output_path.with_name(output_path.name + ".partial").exists()
     assert output_path.with_name(output_path.name + ".checkpoint.json").exists()
     assert input_path.read_text(encoding="utf-8").count("\n") == 2
+
+
+def test_truncated_answer_rejects_only_that_document(tmp_path: Path) -> None:
+    input_path = tmp_path / "source.jsonl"
+    output_path = tmp_path / "parsed.jsonl"
+    rejected_path = tmp_path / "rejected.jsonl"
+    input_path.write_text(
+        _source_line("doc-1", "Mira left.")
+        + "\n"
+        + _source_line("doc-2", "Sol arrived.")
+        + "\n"
+        + _source_line("doc-3", "Ana waited.")
+        + "\n",
+        encoding="utf-8",
+    )
+
+    def generate(*, prompt: str, model: str) -> str:
+        if "Sol arrived." in prompt:
+            raise OutputTruncatedError(
+                "ollama stopped at the output-token limit; "
+                "raise the profile's token budget"
+            )
+        return _answer(prompt=prompt, model=model)
+
+    summary = export_catalog_documents(
+        _parser(generate),
+        input_path=input_path,
+        output_path=output_path,
+        rejected_path=rejected_path,
+    )
+
+    assert (summary.accepted, summary.rejected) == (2, 1)
+    results = [
+        SemanticParseResult.model_validate_json(line)
+        for line in output_path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [item.document.document_id for item in results] == ["doc-1", "doc-3"]
+    rejection = json.loads(rejected_path.read_text(encoding="utf-8"))
+    assert rejection["line_number"] == 2
+    assert "output-token limit" in rejection["error"]
 
 
 def test_cli_uses_selected_catalog_and_reports_rejection(
