@@ -92,3 +92,15 @@ def test_may_finding_is_weak_but_permitted_is_not():
     strong = check_text(_result("The Buyer is permitted to cancel"))
     assert weak[0].score == 0.5
     assert strong[0].score is None
+
+def test_mention_missing_from_evidence_is_flagged():
+    findings = check_text(_result("The cat sat", mention="dog"))
+    assert [(f.assertion_index, f.category) for f in findings] == [(0, "unsupported")]
+
+
+def test_mention_in_evidence_is_fine():
+    assert check_text(_result("The cat sat", mention="cat")) == []
+
+
+def test_small_spelling_difference_is_fine():
+    assert check_text(_result("the organization pays", mention="organisation")) == []

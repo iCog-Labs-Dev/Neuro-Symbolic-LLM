@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from difflib import SequenceMatcher
 from dataclasses import dataclass
 
 from parser.semantic.schema import SemanticParseResult
@@ -40,6 +41,20 @@ def _expected_modality(evidence: str, factuality: str) -> tuple[str | None, bool
     return "permission", not strong  # weak when only "may" decided it
 
 
+def _found(mention: str, evidence: str) -> bool:
+    """True if the mention is in the evidence, allowing small spelling differences."""
+    mention, evidence = mention.lower(), evidence.lower()
+    if mention in evidence:
+        return True
+    words = evidence.split()
+    size = len(mention.split())
+    for i in range(len(words) - size + 1):
+        window = " ".join(words[i : i + size])
+        if SequenceMatcher(None, mention, window).ratio() >= 0.8:
+            return True
+    return False
+
+
 def check_text(result: SemanticParseResult) -> list[SemanticFinding]:
     """Cheap text checks of each assertion against its own evidence."""
     findings: list[SemanticFinding] = []
@@ -68,6 +83,14 @@ def check_text(result: SemanticParseResult) -> list[SemanticFinding]:
         for argument in assertion.arguments:
             entity = entities.get(argument.entity_id)
             mention = entity.mention.text if entity and entity.mention else ""
+            if mention and not _NUMBER_RE.search(mention) and not _found(mention, evidence):
+                findings.append(
+                    SemanticFinding(
+                        assertion_index=index,
+                        category="unsupported",
+                        message=f'"{mention}" is not in the evidence.',
+                    )
+                )
             for number in _NUMBER_RE.findall(mention):
                 if number not in evidence_numbers:
                     findings.append(
