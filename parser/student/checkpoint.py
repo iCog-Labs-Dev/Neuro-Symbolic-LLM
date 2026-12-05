@@ -76,7 +76,9 @@ def save(
     model_state, optimizer_state = get_state_dict(model, optimizer, options=_OPTIONS)
     dcp.save(
         {"model": model_state, "optimizer": optimizer_state},
-        storage_writer=dcp.FileSystemWriter(staging),
+        # No copy-ahead: the overlapping loader needs a GPU stream, which fails
+        # on CPU when another library registers a custom device (e.g. torchax).
+        storage_writer=dcp.FileSystemWriter(staging, per_thread_copy_ahead=0),
         no_dist=not context.distributed,
     )
 

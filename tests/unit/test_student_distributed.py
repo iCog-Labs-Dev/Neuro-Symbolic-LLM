@@ -197,3 +197,21 @@ def test_checkpoint_survives_an_interrupted_swap(tmp_path, left_behind):
     restored = checkpoint.load(directory, fingerprint="run", context=SINGLE, **options)
 
     assert restored == progress
+
+
+def test_checkpoint_saves_on_cpu_when_an_accelerator_is_reported(tmp_path, monkeypatch):
+    # A registered custom device (e.g. torchax) makes torch report an
+    # accelerator on a CPU-only machine; saving must not need GPU streams.
+    model, optimizer, scheduler = _training_state()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    directory = checkpoint.checkpoint_directory(tmp_path)
+    checkpoint.save(
+        directory,
+        model=model,
+        optimizer=optimizer,
+        scheduler=scheduler,
+        progress={"epoch": 0, "micro_batches_done": 0, "updates_done": 0},
+        fingerprint="run",
+        context=SINGLE,
+    )
+    assert (directory / "trainer_state.pt").is_file()
