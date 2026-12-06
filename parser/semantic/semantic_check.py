@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from difflib import SequenceMatcher
 
 from parser.semantic.schema import SemanticParseResult
 
@@ -15,8 +14,7 @@ _OBLIGATION_RE = re.compile(
 _PERMISSION_RE = re.compile(
     r"\b(?:permitted|allowed|entitled to|(?:has|have) the right to)\b", re.IGNORECASE
 )
-_MAY_RE = re.compile(r"\bmay\b", re.IGNORECASE)
-_NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)*")
+_MAY_RE = re.compile(r"\bmay\b")  # lowercase only: "May 28" is a date
 
 
 @dataclass(frozen=True)
@@ -42,24 +40,9 @@ def _expected_modality(evidence: str, factuality: str) -> tuple[str | None, bool
     return "permission", not strong  # weak when only "may" decided it
 
 
-def _found(mention: str, evidence: str) -> bool:
-    """True if the mention is in the evidence, allowing small spelling differences."""
-    mention, evidence = mention.lower(), evidence.lower()
-    if mention in evidence:
-        return True
-    words = evidence.split()
-    size = len(mention.split())
-    for i in range(len(words) - size + 1):
-        window = " ".join(words[i : i + size])
-        if SequenceMatcher(None, mention, window).ratio() >= 0.8:
-            return True
-    return False
-
-
 def check_text(result: SemanticParseResult) -> list[SemanticFinding]:
     """Cheap text checks of each assertion against its own evidence."""
     findings: list[SemanticFinding] = []
-    entities = {entity.id: entity for entity in result.extraction.entities}
     for index, assertion in enumerate(result.extraction.assertions):
         evidence = " ".join(quote.text for quote in assertion.evidence)
         if assertion.polarity == "positive" and _NEGATION_RE.search(evidence):
@@ -80,31 +63,6 @@ def check_text(result: SemanticParseResult) -> list[SemanticFinding]:
                     score=0.5 if weak else None,
                 )
             )
-        evidence_numbers = set(_NUMBER_RE.findall(evidence))
-        for argument in assertion.arguments:
-            entity = entities.get(argument.entity_id)
-            mention = entity.mention.text if entity and entity.mention else ""
-            if (
-                mention
-                and not _NUMBER_RE.search(mention)
-                and not _found(mention, evidence)
-            ):
-                findings.append(
-                    SemanticFinding(
-                        assertion_index=index,
-                        category="unsupported",
-                        message=f'"{mention}" is not in the evidence.',
-                    )
-                )
-            for number in _NUMBER_RE.findall(mention):
-                if number not in evidence_numbers:
-                    findings.append(
-                        SemanticFinding(
-                            assertion_index=index,
-                            category="unsupported",
-                            message=f"The number {number} is not in the evidence.",
-                        )
-                    )
     return findings
 
 

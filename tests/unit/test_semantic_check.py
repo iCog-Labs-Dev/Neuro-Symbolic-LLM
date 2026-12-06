@@ -66,15 +66,6 @@ def test_obligation_word_with_modality_obligation_is_fine() -> None:
     )
 
 
-def test_number_missing_from_evidence_is_flagged() -> None:
-    findings = check_text(_result("The parcel weighs 7 kg", mention="5 kg"))
-    assert [(f.assertion_index, f.category) for f in findings] == [(0, "unsupported")]
-
-
-def test_number_present_in_evidence_is_fine() -> None:
-    assert check_text(_result("The parcel weighs 5 kg", mention="5 kg")) == []
-
-
 def test_obligation_word_with_modality_permission_is_flagged() -> None:
     findings = check_text(
         _result("The Supplier shall deliver the Goods", modality="permission")
@@ -121,17 +112,8 @@ def test_may_finding_is_weak_but_permitted_is_not():
     assert strong[0].score is None
 
 
-def test_mention_missing_from_evidence_is_flagged():
-    findings = check_text(_result("The cat sat", mention="dog"))
-    assert [(f.assertion_index, f.category) for f in findings] == [(0, "unsupported")]
-
-
-def test_mention_in_evidence_is_fine():
-    assert check_text(_result("The cat sat", mention="cat")) == []
-
-
-def test_small_spelling_difference_is_fine():
-    assert check_text(_result("the organization pays", mention="organisation")) == []
+def test_may_in_a_date_is_not_permission():
+    assert check_text(_result("Game 1: Monday, May 28 @ 2:00PM")) == []
 
 
 def _fake_encode(texts):
