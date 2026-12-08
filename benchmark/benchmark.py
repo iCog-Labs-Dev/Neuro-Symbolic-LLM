@@ -982,6 +982,11 @@ def _load_deployed_metrics(
             "a4_communication_p95_ms",
         }
         has_latency = any(symbolic.get(key) is not None for key in latency_keys)
+        # The A4 report reads these two metrics from its symbolic section.
+        for metric, field in (("domain_kl", "kl"), ("token_accuracy", "token_accuracy")):
+            values = _mean_finite([row.get(field) for row in test_domains.values()])
+            if values is not None:
+                symbolic[metric] = values
         latency_reason = (
             None
             if has_latency
@@ -1001,7 +1006,7 @@ def _load_deployed_metrics(
             "representation": {
                 "reason": (
                     "A4 symbolic diagnostics require separate metrics/a4 "
-                    "evaluation artifacts; training results contain CE/PPL only."
+                    "evaluation artifacts."
                 )
             },
             "a4": {

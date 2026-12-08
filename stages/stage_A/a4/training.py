@@ -15,6 +15,12 @@ import numpy as np
 import optax
 
 from metrics.a4.console import training_row
+from metrics.performance import (
+    calibration_stats,
+    ece_from_stats,
+    kl_to_base,
+    token_accuracy,
+)
 from residual.symbolic_head.alignment import ValuePredictor
 from stages.results import RunWriter
 from stages.stage_A.a4.checkpoint import pack_head_params
@@ -263,14 +269,14 @@ def evaluate(
     eval_batches=None,
     symbolic_enabled=True,
 ):
-    """Evaluate label-free deployment cross-entropy and perplexity.
+    """Evaluate label-free deployment metrics with KL against the frozen base LLM.
 
     eval_batches allows validation and test evaluation to use
     different batch counts.
     """
 
-    def loss(head_params, ids, mask):
-        clean, _ = model.continuous.clean_pass(ids)
+    def batch_metrics(head_params, ids, mask):
+        clean, base_logits = model.continuous.clean_pass(ids)
 
         latents = model.continuous.predict_latents(frozen_residual, clean)
 
@@ -282,15 +288,17 @@ def evaluate(
             symbolic_enabled=symbolic_enabled,
         )
 
-        labels = jnp.where(mask, ids, -100)
-
-        return model.continuous.sub.compute_loss(
-            result.logits,
-            labels,
-            losses=("CE",),
+        labels = jnp.concatenate(
+            (ids[:, :1], jnp.where(mask, ids[:, 1:], -100)), axis=1
+        )
+        return (
+            model.continuous.sub.compute_loss(result.logits, labels, losses=("CE",)),
+            kl_to_base(base_logits, result.logits, labels),
+            token_accuracy(result.logits, labels),
+            calibration_stats(result.logits, labels),
         )
 
-    evaluate_batch = jax.jit(loss) if training.jit else loss
+    evaluate_batch = jax.jit(batch_metrics) if training.jit else batch_metrics
 
     num_batches = training.eval_batches if eval_batches is None else eval_batches
 
@@ -303,21 +311,32 @@ def evaluate(
     if token_masks is None:
         token_masks = np.ones_like(blocks, dtype=bool)
 
-    total, predictions = 0.0, 0
+    total_loss, total_kl, total_correct, predictions = 0.0, 0.0, 0.0, 0
+    calibration = []
 
     for index, ids in enumerate(batches):
         start = index * training.batch_size
         mask = token_masks[start : start + len(ids)]
 
-        count = int(np.sum(mask[:, 1:] & mask[:, :-1]))
+        targets = blocks[start : start + len(ids), 1:]
+        valid = mask[:, 1:] & mask[:, :-1] & (targets != -100)
+        count = int(np.sum(valid))
+        if not count:
+            continue
 
-        total += float(evaluate_batch(params, ids, jnp.asarray(mask))) * count
+        loss, kl, accuracy, stats = jax.device_get(
+            evaluate_batch(params, ids, jnp.asarray(valid))
+        )
+        total_loss += float(loss) * count
+        total_kl += float(kl) * count
+        total_correct += float(accuracy) * count
         predictions += count
+        calibration.append(stats)
 
     if not predictions:
         raise ValueError("Evaluation requires real next-token targets")
 
-    mean = total / predictions
+    mean = total_loss / predictions
 
     if not math.isfinite(mean):
         raise FloatingPointError("Nonfinite evaluation loss")
@@ -325,6 +344,9 @@ def evaluate(
     return {
         "loss": mean,
         "ppl": math.exp(mean),
+        "kl": total_kl / predictions,
+        "token_accuracy": total_correct / predictions,
+        "ece": float(ece_from_stats(*np.sum(calibration, axis=0))),
         "batches": len(batches),
         "tokens": predictions,
     }
