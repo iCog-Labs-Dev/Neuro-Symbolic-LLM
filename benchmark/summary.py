@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import math
 import re
 from collections.abc import Mapping
 from pathlib import Path
@@ -31,6 +32,42 @@ def _cell(values: list[float]) -> str:
 
 def _safe_text(value: Any) -> str:
     return str(value).replace("|", "/").replace("\n", " ")
+
+
+def _finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    numeric = float(value)
+    return numeric if math.isfinite(numeric) else None
+
+
+def _a4_training_step_mean_ms(record: Mapping[str, Any]) -> float | None:
+    a4_eval = record.get("deployed_evaluation", {}).get("a4", {})
+    step_ms = _finite_float(a4_eval.get("training_step_mean_ms"))
+    if step_ms is not None:
+        return step_ms
+    if record.get("method") == "a4":
+        return _finite_float(record.get("mean_step_time"))
+    return None
+
+
+def _record_mean_step_time(record: Mapping[str, Any]) -> float | None:
+    if record.get("method") == "a4":
+        return _a4_training_step_mean_ms(record)
+    return _finite_float(record.get("mean_step_time"))
+
+
+def _a4_training_step_time_reason(
+    record: Mapping[str, Any], detail_reasons: Mapping[str, Any]
+) -> str:
+    if detail_reasons.get("training_step_mean_ms"):
+        return str(detail_reasons["training_step_mean_ms"])
+    if record.get("a4_mode") in {
+        "runtime_sequential",
+        "sequential_aligned",
+    } or record.get("a4_data_mode") in {"runtime", "sequential-aligned"}:
+        return "Sequential A4 runner does not record training_step_mean_ms in results.json."
+    return "training_step_mean_ms was not recorded in results.json."
 
 
 def _format_task_order(order: list[str]) -> str:
@@ -63,7 +100,7 @@ def _comparison_table(
         f"| Method | {' | '.join(labels)} |",
         f"|---|{'---:|' * len(labels)}",
     ]
-    metric_samples = {
+    metric_samples: dict[str, dict[str, list[tuple[int, float]]]] = {
         key: (
             _metric_samples(cohort, key)
             if cohort
@@ -99,6 +136,162 @@ def _comparison_table(
     return lines
 
 
+def _compressibility_tables(records: list[dict[str, Any]]) -> list[str]:
+    """Show complete saved rank curves, counting each matched sweep once."""
+    lines = [
+        "## Residual compressibility by rank",
+        "",
+        "Values are validation-loss improvement divided by improvement at the reference rank. "
+        "The reference is 1 by definition; values above 1 exceed its improvement, and negative "
+        "values mean worse loss than the base model. n counts measured sweeps (seeds/data).",
+        "",
+    ]
+    groups: dict[
+        tuple[Any, ...], dict[str, dict[tuple[Any, Any], dict[str, float]]]
+    ] = {}
+    for record in records:
+        curve = record.get("residual_compressibility")
+        if record.get("status") == "invalid" or not curve:
+            continue
+        ranks = tuple(sorted(int(rank) for rank in curve))
+        reference = (record.get("compressibility_detail") or {}).get(
+            "reference_rank"
+        ) or max(ranks)
+        condition = (
+            record.get("protocol", "sequential"),
+            tuple(record.get("task_order", ())),
+            tuple(record.get("heldout_tasks", ())),
+            record.get("runtime_source", "unknown"),
+            reference,
+            ranks,
+        )
+        method = str(record["method"]).upper()
+        label = f"{method}, K={record.get('k')}" if method == "A3" else method
+        sweeps = groups.setdefault(condition, {}).setdefault(label, {})
+        # Every rank record repeats the curve for its sweep. Do not count it again.
+        sweep = (record.get("seed"), record.get("runtime_data_sha256"))
+        sweeps[sweep] = curve
+    if not groups:
+        return lines + [
+            "N/A: no valid matched rank sweeps with a reliable reference.",
+            "",
+        ]
+    for condition, methods in sorted(groups.items(), key=lambda item: str(item[0])):
+        protocol, order, heldout, source, reference, ranks = condition
+        lines += [
+            f"Protocol: {_safe_text(protocol)}; runtime source: {_safe_text(source)}; "
+            f"task order: {_safe_text(_format_task_order(list(order)))}; "
+            f"held-out tasks: {_safe_text(', '.join(heldout) or 'none')}.",
+            "",
+            "| Method/configuration | "
+            + " | ".join(
+                f"Rank {rank}" + (" reference" if rank == reference else "")
+                for rank in ranks
+            )
+            + " |",
+            "|---|" + "---:|" * len(ranks),
+        ]
+        for label, sweeps in sorted(methods.items()):
+            cells = []
+            for rank in ranks:
+                values = [
+                    value
+                    for curve in sweeps.values()
+                    for value in metric_values_for_record(
+                        {"residual_compressibility": curve},
+                        "residual_compressibility",
+                        rank,
+                    )
+                ]
+                cells.append(
+                    f"{fmean(values):.3f} (n={len(values)})" if values else "N/A"
+                )
+            lines.append(f"| {_safe_text(label)} | " + " | ".join(cells) + " |")
+        lines.append("")
+    return lines
+
+
+def _a4_mean_seen_loss_reason(record: Mapping[str, Any]) -> str:
+    if record.get("validation_scope") == "shared":
+        return (
+            "Shared ROCStories validation measures CE/PPL after each task without "
+            "per-task seen-loss averages."
+        )
+    if (
+        record.get("a4_mode") == "runtime_sequential"
+        or record.get("a4_data_mode") == "runtime"
+    ):
+        return "Runtime sequential A4 does not record mean_seen_loss in results.json."
+    if (
+        record.get("a4_mode") == "standalone_aligned"
+        or record.get("a4_data_mode") == "aligned"
+    ):
+        return "Standalone single-task A4 has no sequential task matrix."
+    return "mean_seen_loss was not recorded in results.json."
+
+
+def _a4_missing_detail_metrics(record: Mapping[str, Any]) -> list[tuple[str, str]]:
+    if record.get("status") == "invalid":
+        return []
+    a4_eval = record.get("deployed_evaluation", {}).get("a4", {})
+    detail = a4_eval.get("symbolic_detail", {})
+    detail_reasons = a4_eval.get("detail_reasons", {})
+    missing: list[tuple[str, str]] = []
+    if record.get("mean_seen_loss") is None:
+        missing.append(("Mean seen loss", _a4_mean_seen_loss_reason(record)))
+    if "Key loss (mean)" not in detail:
+        missing.append(
+            (
+                "Key loss",
+                detail_reasons.get(
+                    "key_loss",
+                    (
+                        "Runtime sequential A4 trains CE-only without alignment labels or task_metrics."
+                        if record.get("a4_data_mode") == "runtime"
+                        else "Aligned task_metrics did not record finite key loss means."
+                    ),
+                ),
+            )
+        )
+    if "Value loss (mean)" not in detail:
+        missing.append(
+            (
+                "Value loss",
+                detail_reasons.get(
+                    "value_loss",
+                    (
+                        "Runtime sequential A4 trains CE-only without alignment labels or task_metrics."
+                        if record.get("a4_data_mode") == "runtime"
+                        else "Aligned task_metrics did not record finite value loss means."
+                    ),
+                ),
+            )
+        )
+    if "gradient_norms" in detail_reasons:
+        missing.append(("Gradient norms", detail_reasons["gradient_norms"]))
+    if _a4_training_step_mean_ms(record) is None:
+        missing.append(
+            (
+                "Training step mean (ms)",
+                _a4_training_step_time_reason(record, detail_reasons),
+            )
+        )
+    if (
+        "Run wall time (s; includes evaluation and checkpointing)" not in detail
+        and record.get("run_wall_time_s") is None
+    ):
+        missing.append(
+            (
+                "Run wall time (includes evaluation and checkpointing)",
+                detail_reasons.get(
+                    "training_time",
+                    "Run wall time (includes evaluation and checkpointing) was not recorded.",
+                ),
+            )
+        )
+    return missing
+
+
 def _combined_evidence_table(records: list[dict[str, Any]]) -> list[str]:
     lines = [
         "## Run evidence, dataset token accuracy, and N/A reasons",
@@ -115,6 +308,9 @@ def _combined_evidence_table(records: list[dict[str, Any]]) -> list[str]:
             values = metric_values_for_record(record, key, int(record.get("rank", 16)))
             if not values:
                 reason = measurement_reason(record, key)
+                missing.append(f"{label}: {reason}")
+        if record.get("method") == "a4":
+            for label, reason in _a4_missing_detail_metrics(record):
                 missing.append(f"{label}: {reason}")
         reason_cell = _safe_text("; ".join(missing) if missing else "None")
         domains = record.get("deployed_evaluation", {}).get("domains", {})
@@ -146,8 +342,83 @@ def _figure_notice() -> list[str]:
     ]
 
 
-def _a4_detail_table(records: list[dict[str, Any]]) -> list[str]:
+def _step_time_table(records: list[dict[str, Any]]) -> list[str]:
+    lines = [
+        "## Training step time",
+        "",
+        "A1-A3 runners record `mean_step_time` in seconds (excluding the first traced step); "
+        "A4 records `training_step_mean_ms` in milliseconds when emitted.",
+        "",
+        "| Run | Method | Seed | Rank | K | Mean step time | Unit | Run wall time (s) | Note |",
+        "|---|---|---:|---:|---:|---:|---|---:|---|",
+    ]
+    for record in records:
+        if record.get("status") == "invalid":
+            continue
+        method = str(record.get("method", "N/A"))
+        step_time = _record_mean_step_time(record)
+        wall_time = _finite_float(record.get("run_wall_time_s"))
+        wall_cell = _cell([wall_time]) if wall_time is not None else "N/A"
+        if method == "a4":
+            unit = "ms"
+            detail_reasons = (
+                record.get("deployed_evaluation", {})
+                .get("a4", {})
+                .get("detail_reasons", {})
+            )
+            note = (
+                "None"
+                if step_time is not None
+                else _a4_training_step_time_reason(record, detail_reasons)
+            )
+        else:
+            unit = "s"
+            note = (
+                "None"
+                if step_time is not None
+                else "mean_step_time was not recorded in results.json."
+            )
+        step_cell = _cell([step_time]) if step_time is not None else "N/A"
+        lines.append(
+            f"| {_safe_text(record.get('run_id', 'N/A'))} | "
+            f"{_safe_text(method.upper())} | "
+            f"{record.get('seed', 'N/A')} | {record.get('rank', 'N/A')} | "
+            f"{record.get('k', 'N/A')} | {step_cell} | {unit} | {wall_cell} | "
+            f"{_safe_text(note)} |"
+        )
+    if len(lines) == 6:
+        lines.append(
+            "| N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | No valid evaluated runs |"
+        )
+    lines.append("")
+    return lines
+
+
+def _a4_detail_table(
+    records: list[dict[str, Any]], failed_a4_runs: int = 0
+) -> list[str]:
     lines = ["## A4 Run Evidence", ""]
+    has_a4 = any(
+        record.get("method") == "a4" and record.get("status") != "invalid"
+        for record in records
+    )
+    if not has_a4 and not failed_a4_runs:
+        return []
+    lines.extend(
+        [
+            "Non-finite updates limitation: the A4 trainer aborts on the first non-finite "
+            f"value, so completed runs record 0 non-finite updates and failed/aborted runs "
+            f"are counted separately ({failed_a4_runs} failed A4 runs).",
+            "",
+            "Validation aggregation rule: when `shared_validation` is present, overall "
+            "validation CE/PPL equals `shared_validation` directly (reporting N/A if "
+            "non-finite instead of falling back to group means so overlapping partitions "
+            "are not double-counted), while continual-learning metrics (loss matrix, "
+            "forgetting, mean seen loss, backward transfer) use only the three held-out "
+            "groups and test CE/PPL uses `shared_test`.",
+            "",
+        ]
+    )
     for record in records:
         if record.get("method") != "a4" or record.get("status") == "invalid":
             continue
@@ -187,7 +458,23 @@ def _a4_detail_table(records: list[dict[str, Any]]) -> list[str]:
                         f"Backward transfer in CE is {record['backward_transfer_ce']:.4g}.",
                     ]
                 )
+            if record.get("mean_seen_loss") is not None:
+                lines.extend(
+                    [
+                        "",
+                        f"Mean seen loss is {record['mean_seen_loss']:.4g}.",
+                    ]
+                )
+            else:
+                lines.extend(
+                    [
+                        "",
+                        f"Mean seen loss is N/A ({_a4_mean_seen_loss_reason(record)}).",
+                    ]
+                )
             lines.append("")
+        elif record.get("mean_seen_loss") is not None:
+            lines.extend([f"Mean seen loss is {record['mean_seen_loss']:.4g}.", ""])
         baseline = record.get("frozen_a3_baseline", {})
         if baseline:
             lines.extend(
@@ -201,24 +488,52 @@ def _a4_detail_table(records: list[dict[str, Any]]) -> list[str]:
                     "",
                 ]
             )
-        detail = (
-            record.get("deployed_evaluation", {})
-            .get("a4", {})
-            .get("symbolic_detail", {})
-        )
-        if detail:
+        a4_eval = record.get("deployed_evaluation", {}).get("a4", {})
+        detail = a4_eval.get("symbolic_detail", {})
+        detail_reasons = a4_eval.get("detail_reasons", {})
+        detail_rows: list[tuple[str, str]] = []
+        for label, value in detail.items():
+            if label.startswith("Non-finite updates"):
+                detail_rows.append((label, f"{int(value)}"))
+            elif isinstance(value, int | float) and not isinstance(value, bool):
+                detail_rows.append((label, _cell([float(value)])))
+            elif value is not None:
+                detail_rows.append((label, _safe_text(value)))
+        step_mean_ms = _a4_training_step_mean_ms(record)
+        if all(r[0] != "Training step mean (ms)" for r in detail_rows):
+            if step_mean_ms is not None:
+                detail_rows.append(("Training step mean (ms)", _cell([step_mean_ms])))
+            else:
+                detail_rows.append(
+                    (
+                        "Training step mean (ms)",
+                        f"N/A ({_a4_training_step_time_reason(record, detail_reasons)})",
+                    )
+                )
+        for reason_key, label in (
+            ("key_loss", "Key loss (mean)"),
+            ("value_loss", "Value loss (mean)"),
+            ("gradient_norms", "Gradient norms"),
+            (
+                "training_time",
+                "Run wall time (s; includes evaluation and checkpointing)",
+            ),
+        ):
+            if reason_key in detail_reasons and all(r[0] != label for r in detail_rows):
+                detail_rows.append((label, f"N/A ({detail_reasons[reason_key]})"))
+        if detail_rows:
             lines.extend(
                 [
                     "| Symbolic metric | Value |",
                     "|---|---:|",
                     *(
-                        f"| {_safe_text(label)} | {_cell([float(value)])} |"
-                        for label, value in detail.items()
+                        f"| {_safe_text(label)} | {_safe_text(val)} |"
+                        for label, val in detail_rows
                     ),
                     "",
                 ]
             )
-    return lines if len(lines) > 2 else []
+    return lines
 
 
 def report_manifest(
@@ -233,6 +548,9 @@ def report_manifest(
     manifest = _read_json(output_dir / "manifest.json")
     evaluation = _read_json(output_dir / "evaluation.json")
     records = evaluation.get("records", [])
+    failed_runs = int(evaluation.get("failed_runs", 0))
+    failed_by_method = evaluation.get("failed_runs_by_method") or {}
+    failed_a4_runs = int(failed_by_method.get("a4", 0))
     destination.mkdir(parents=True, exist_ok=True)
     stage_root = destination / "stage_A"
     comparison = stage_root / "comparison"
@@ -243,6 +561,7 @@ def report_manifest(
         "",
         f"Runtime source: {manifest.get('runtime_source', 'unknown')}",
         f"Realized task order: {_realized_task_orders(records)}",
+        f"Failed runs in manifest: {failed_runs}",
         "",
         "Only measured values are reported; missing evidence is N/A.",
         "",
@@ -273,7 +592,9 @@ def report_manifest(
         "read/write overlap across layers. Ablation fidelity compares predicted and "
         "actual held-out loss changes for sampled rank channels.",
         "",
+        *_compressibility_tables(records),
         *_combined_evidence_table(records),
+        *_step_time_table(records),
         *_figure_notice(),
     ]
     general = comparison / "stage_a_general_report.md"
@@ -292,7 +613,7 @@ def report_manifest(
             *_figure_notice(),
         ]
         if method == "a4":
-            content[4:4] = _a4_detail_table(records)
+            content[4:4] = _a4_detail_table(records, failed_a4_runs=failed_a4_runs)
         path.write_text("\n".join(content) + "\n", encoding="utf-8")
         reports[method] = path
     report = destination / "REPORT.md"
@@ -308,26 +629,49 @@ def report_manifest(
             "metrics": [
                 key for _, key, _ in (INTERNAL_METRIC_SPECS + EXTERNAL_METRIC_SPECS)
             ],
+            "failed_runs": failed_runs,
+            "failed_runs_by_method": failed_by_method,
             "runs": [
                 {
                     "run_id": row["run_id"],
                     "task_order": row.get("task_order", []),
+                    "mean_step_time": _record_mean_step_time(row),
+                    "backward_transfer_ce": next(
+                        iter(
+                            metric_values_for_record(
+                                row, "backward_transfer", int(row.get("rank", 16))
+                            )
+                        ),
+                        None,
+                    ),
                     **(
                         {
-                            key: row.get(key)
-                            for key in (
-                                "a4_data_mode",
-                                "a4_arm",
-                                "seed",
-                                "rank",
-                                "protocol",
-                                "validation_scope",
-                                "after_task",
-                                "backward_transfer_ce",
-                                "task_epochs",
-                                "checkpoints",
-                                "frozen_a3_baseline",
-                            )
+                            **{
+                                key: row.get(key)
+                                for key in (
+                                    "a4_mode",
+                                    "a4_data_mode",
+                                    "a4_arm",
+                                    "seed",
+                                    "rank",
+                                    "protocol",
+                                    "validation_scope",
+                                    "after_task",
+                                    "mean_seen_loss",
+                                    "run_wall_time_s",
+                                    "nonfinite_updates",
+                                    "task_epochs",
+                                    "checkpoints",
+                                    "frozen_a3_baseline",
+                                )
+                            },
+                            "training_step_mean_ms": _a4_training_step_mean_ms(row),
+                            "symbolic_detail": (
+                                row.get("deployed_evaluation", {})
+                                .get("a4", {})
+                                .get("symbolic_detail", {})
+                            ),
+                            "na_reasons": dict(_a4_missing_detail_metrics(row)),
                         }
                         if row.get("method") == "a4"
                         else {}
