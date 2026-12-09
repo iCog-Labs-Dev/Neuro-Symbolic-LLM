@@ -983,7 +983,10 @@ def _load_deployed_metrics(
         }
         has_latency = any(symbolic.get(key) is not None for key in latency_keys)
         # The A4 report reads these two metrics from its symbolic section.
-        for metric, field in (("domain_kl", "kl"), ("token_accuracy", "token_accuracy")):
+        for metric, field in (
+            ("domain_kl", "kl"),
+            ("token_accuracy", "token_accuracy"),
+        ):
             values = _mean_finite([row.get(field) for row in test_domains.values()])
             if values is not None:
                 symbolic[metric] = values
