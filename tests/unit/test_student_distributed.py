@@ -175,7 +175,7 @@ def test_memory_estimate_from_model_config(tmp_path):
         + 64
     )
     state = parameters * 2 * 4
-    logits = 100 * 1000 * (2 + 4 + 4)
+    logits = 100 * 1000 * 12
     assert memory.replica_gib == pytest.approx((state + logits) / 1024**3)
     assert memory.sharded_gib == pytest.approx((state / 2 + logits) / 1024**3)
     assert memory.gpu_gib == 1.0

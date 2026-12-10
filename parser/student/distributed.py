@@ -32,6 +32,10 @@ _COLLECTIVE_TIMEOUT = timedelta(minutes=30)
 # context, allocator fragmentation and activations the estimate leaves out.
 _GPU_MEMORY_BUDGET = 0.8
 
+# Peak bytes per logit value in the full fine-tuning loss backward: the float32
+# log-softmax, its gradient and the input gradient (measured, bf16 and fp32).
+_LOSS_BYTES_PER_LOGIT = 12
+
 _GIB = 1024**3
 
 
@@ -125,7 +129,8 @@ def launch(nproc: int, arguments: list[str]) -> None:
     if completed.returncode != 0:
         raise RuntimeError(
             f"Distributed student training failed (exit {completed.returncode}); "
-            "rerun the same command to resume from the last training checkpoint"
+            "see the error above. If a training checkpoint was saved, rerunning "
+            "the same command resumes from it"
         )
 
 
@@ -215,9 +220,9 @@ def estimate_full_finetune(
 
     Weights, gradients and the two AdamW moments share the model dtype
     (4 values per parameter); fsdp divides them by the number of GPUs. The
-    vocabulary logits of one micro-batch, their float32 copy in the loss and
-    its gradient are not sharded and dominate for long documents and large
-    vocabularies. Checkpointed activations are covered by the budget margin.
+    loss over the vocabulary logits of one micro-batch is not sharded and
+    dominates for long documents and large vocabularies. Checkpointed
+    activations are covered by the budget margin.
     """
     from transformers import AutoConfig, AutoModelForCausalLM
 
@@ -229,7 +234,7 @@ def estimate_full_finetune(
     del skeleton
 
     training_state = parameters * bytes_per_value * 4
-    logits = batch_size * sequence_length * vocabulary * (bytes_per_value + 4 + 4)
+    logits = batch_size * sequence_length * vocabulary * _LOSS_BYTES_PER_LOGIT
     return FullFinetuneEstimate(
         replica_gib=(training_state + logits) / _GIB,
         sharded_gib=(training_state / world_size + logits) / _GIB,

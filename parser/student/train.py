@@ -372,9 +372,11 @@ def standard_causal_lm_step(
 
     labels = batch["labels"]
     shifted_labels = labels[:, 1:]
-    shifted_logits = outputs.logits[:, :-1, :]
+    predictions = outputs.logits[:, :-1, :].argmax(dim=-1)
 
-    predictions = shifted_logits.argmax(dim=-1)
+    # Drop the model's logits before backward; autograd keeps only the
+    # float32 copy the loss needs.
+    del outputs
 
     mask = shifted_labels != -100
 
@@ -424,7 +426,8 @@ def save_model(
     print(f"\n  Model saved to: {output_dir}")
     print("  Files saved:")
 
-    for file_path in sorted(output_path.iterdir()):
+    # List files only; the checkpoint folder is deleted after saving.
+    for file_path in sorted(path for path in output_path.iterdir() if path.is_file()):
         size = file_path.stat().st_size / 1024
 
         if size > 1024:
@@ -872,10 +875,15 @@ def _train(
             f"(GPU has {estimate.gpu_gib:.1f} GiB)"
         )
         if not estimate.sharded_fits():
+            fixes = (
+                "use LoRA, a shorter max_length or batch_size 1"
+                if train_cfg["batch_size"] > 1
+                else "use LoRA or a shorter max_length"
+            )
             print(
                 "  Warning: this may run out of GPU memory even when sharded. "
-                "Most of it is the vocabulary logits of one batch: use LoRA, a "
-                "shorter max_length, or batch_size 1."
+                "Most of it is the loss over the vocabulary logits of one batch: "
+                f"{fixes}."
             )
 
     print("\nSTEP 4: Loading base model")
@@ -1021,29 +1029,48 @@ def _train(
         )
 
     def out_of_memory(epoch: int, batch_index: int) -> RuntimeError:
-        """Stop cleanly: keep the state of the last update, explain the fix."""
+        """Stop cleanly and explain the fix.
+
+        Outside fsdp, with checkpointing on, the last update is saved first.
+        """
         optimizer.zero_grad(set_to_none=True)
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         # The state is still that of the last update. fsdp skips this save:
-        # a failed rank can block the collective save.
+        # the other ranks may be blocked in a collective.
         saved = ""
         if checkpointing and strategy != "fsdp":
             save_checkpoint()
-            saved = " Training state saved; rerun the same command to resume."
+            saved = (
+                " Training state saved; rerunning the same command resumes from "
+                "it (changed settings start a new run)."
+            )
+        fixes = []
+        if train_cfg["batch_size"] > 1:
+            fixes.append(
+                "lower batch_size (raise gradient_accumulation_steps to keep the "
+                "same examples per update)"
+            )
+        fixes.append("set max_length")
+        if method == "full":
+            fixes.append("use LoRA")
+            if strategy == "ddp":
+                fixes.append("use parallel=fsdp to split the model across the GPUs")
+        choices = (
+            f"{', '.join(fixes[:-1])} or {fixes[-1]}" if len(fixes) > 1 else fixes[0]
+        )
         return RuntimeError(
             f"GPU out of memory at epoch {epoch + 1}, batch {batch_index + 1}."
-            f"{saved} To fit: lower batch_size (raise gradient_accumulation_steps "
-            "to keep the same examples per update), set max_length, use LoRA, "
-            "or use parallel=fsdp for full fine-tuning on several GPUs."
+            f"{saved} To fit: {choices}."
         )
 
     optimizer.zero_grad()
     model.train()
 
     # STEP 6: Training loop.
-    # Preserve original global reporting schedule.
-    global_step = 0
+    # Report every 50 batches across epochs; a resumed run continues the count.
+    global_step = progress["epoch"] * len(train_loader) + progress["micro_batches_done"]
+    reported_batches = 0
     total_loss = 0.0
     total_correct = 0
     total_tokens = 0
@@ -1084,11 +1111,20 @@ def _train(
                         batch,
                         backward=True,
                     )
-            except torch.cuda.OutOfMemoryError:
+            except torch.cuda.OutOfMemoryError as error:
+                if strategy == "fsdp":
+                    # fsdp exchanges weights inside forward and backward, so the
+                    # other ranks may be waiting on this one: stop now and let
+                    # torchrun end them.
+                    raise out_of_memory(epoch, batch_index) from error
                 succeeded = False
                 batch = loss = None
 
-            if not distributed.all_ranks_succeeded(context, succeeded):
+            # ddp and single exchange nothing inside a step, so all ranks can
+            # agree here and stop together.
+            if strategy != "fsdp" and not distributed.all_ranks_succeeded(
+                context, succeeded
+            ):
                 raise out_of_memory(epoch, batch_index)
 
             accumulated_tokens += batch_tokens
@@ -1147,10 +1183,10 @@ def _train(
                 total_tokens += batch_tokens
 
             global_step += 1
+            reported_batches += 1
 
-            # Original behavior: every 50 global batches across epochs.
             if global_step % 50 == 0:
-                avg_loss = total_loss / 50
+                avg_loss = total_loss / reported_batches
 
                 accuracy = total_correct / total_tokens if total_tokens > 0 else 0.0
 
@@ -1164,6 +1200,7 @@ def _train(
                 total_loss = 0.0
                 total_correct = 0
                 total_tokens = 0
+                reported_batches = 0
 
             del loss
             del batch
