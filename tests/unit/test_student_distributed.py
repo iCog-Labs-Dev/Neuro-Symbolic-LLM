@@ -215,3 +215,19 @@ def test_checkpoint_saves_on_cpu_when_an_accelerator_is_reported(tmp_path, monke
         context=SINGLE,
     )
     assert (directory / "trainer_state.pt").is_file()
+
+
+def test_resume_restores_random_state(tmp_path):
+    model, optimizer, scheduler = _training_state()
+    directory = checkpoint.checkpoint_directory(tmp_path)
+    options = {"model": model, "optimizer": optimizer, "scheduler": scheduler}
+    torch.manual_seed(123)
+    checkpoint.save(
+        directory, progress={}, fingerprint="run", context=SINGLE, **options
+    )
+    expected = torch.rand(4)  # what dropout would draw next without a stop
+
+    torch.manual_seed(999)  # a fresh process has a different state
+    checkpoint.load(directory, fingerprint="run", context=SINGLE, **options)
+
+    torch.testing.assert_close(torch.rand(4), expected)

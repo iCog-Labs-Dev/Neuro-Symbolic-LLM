@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import random
 import shutil
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ from torch.distributed.checkpoint.state_dict import (
 from parser.student.distributed import ParallelContext, barrier
 
 _TRAINER_STATE = "trainer_state.pt"
+_RNG_STATE = "rng_rank{rank}.pt"
 _OPTIONS = StateDictOptions(ignore_frozen_params=True)
 # Frozen weights (the LoRA base model) are not in the checkpoint; they come
 # from the base model. dcp.load already fails if a trainable tensor is missing.
@@ -73,6 +75,8 @@ def save(
         staging.mkdir(parents=True)
     barrier(context)
 
+    # Save each rank's random state so a resumed run matches an uninterrupted one.
+    torch.save(_rng_state(), staging / _RNG_STATE.format(rank=context.rank))
     model_state, optimizer_state = get_state_dict(model, optimizer, options=_OPTIONS)
     dcp.save(
         {"model": model_state, "optimizer": optimizer_state},
@@ -149,7 +153,27 @@ def load(
         options=_LOAD_OPTIONS,
     )
     scheduler.load_state_dict(trainer_state["scheduler"])
+    rng_path = directory / _RNG_STATE.format(rank=context.rank)
+    if rng_path.is_file():
+        _restore_rng_state(torch.load(rng_path, weights_only=False))
     return dict(trainer_state["progress"])
+
+
+def _rng_state() -> dict[str, Any]:
+    state: dict[str, Any] = {
+        "python": random.getstate(),
+        "torch": torch.get_rng_state(),
+    }
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
+        state["cuda"] = torch.cuda.get_rng_state()
+    return state
+
+
+def _restore_rng_state(state: dict[str, Any]) -> None:
+    random.setstate(state["python"])
+    torch.set_rng_state(state["torch"])
+    if "cuda" in state and torch.cuda.is_available():
+        torch.cuda.set_rng_state(state["cuda"])
 
 
 def clear(directory: Path, context: ParallelContext) -> None:

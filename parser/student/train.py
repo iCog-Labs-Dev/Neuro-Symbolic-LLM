@@ -799,8 +799,13 @@ def _train(
             shuffle=True,
             seed=seed,
         )
+        # Own generator, so starting an epoch does not draw from the global
+        # random state that dropout uses (needed for an exact resume).
         train_loader = DataLoader(
-            train_dataset, sampler=train_sampler, **loader_options
+            train_dataset,
+            sampler=train_sampler,
+            generator=shuffle_generator,
+            **loader_options,
         )
         # Like the training sampler, this repeats up to (GPUs - 1) examples so
         # every GPU runs the same number of batches.
@@ -845,9 +850,10 @@ def _train(
             sequence_length=required_length,
             batch_size=train_cfg["batch_size"],
             world_size=context.world_size,
-            gpu_memory_bytes=torch.cuda.get_device_properties(
-                context.device
-            ).total_memory,
+            # The smallest GPU decides, so all ranks pick the same strategy.
+            gpu_memory_bytes=distributed.smallest_across_ranks(
+                context, torch.cuda.get_device_properties(context.device).total_memory
+            ),
         )
 
     strategy = distributed.choose_strategy(

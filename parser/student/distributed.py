@@ -293,6 +293,15 @@ def sum_across_ranks(context: ParallelContext, *values: float) -> list[float]:
     return [float(total) for total in totals.tolist()]
 
 
+def smallest_across_ranks(context: ParallelContext, value: int) -> int:
+    """Return the minimum over all ranks, so every rank makes the same choice."""
+    if not context.distributed:
+        return value
+    smallest = torch.tensor([value], dtype=torch.int64, device=context.device)
+    dist.all_reduce(smallest, op=dist.ReduceOp.MIN)
+    return int(smallest.item())
+
+
 def broadcast_parameters(
     context: ParallelContext, parameters: list[torch.nn.Parameter]
 ) -> None:
