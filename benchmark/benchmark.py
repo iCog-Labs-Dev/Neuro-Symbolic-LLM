@@ -463,11 +463,11 @@ RUNNERS = {
     "a3": ROOT / "experiments" / "run_stage_a3.py",
     "a4": ROOT / "experiments" / "run_stage_a4.py",
 }
-A4_ARM_CONFIGS = {
-    "ce_only": ROOT / "configs/stage_A/a4_ce_only.yaml",
-    "key_only": ROOT / "configs/stage_A/a4_key_only.yaml",
-    "value_only": ROOT / "configs/stage_A/a4_value_only.yaml",
-    "full": DEFAULT_CONFIGS["a4"],
+A4_ARM_OVERRIDES: dict[str, dict[str, float]] = {
+    "ce_only": {"key_weight": 0.0, "value_weight": 0.0},
+    "key_only": {"key_weight": 1.0, "value_weight": 0.0},
+    "value_only": {"key_weight": 0.0, "value_weight": 1.0},
+    "full": {},
 }
 A4_BANK_FIELDS = ("a4_patterns", "a4_embeddings")
 A4_ALIGNED_FIELDS = (
@@ -1666,7 +1666,7 @@ def expand_specs(
         if a4_mode not in {"aligned", "runtime", "sequential-aligned"}:
             raise ValueError(f"Unknown A4 data mode: {a4_mode}")
         if len(set(a4_arms)) != len(a4_arms) or any(
-            arm not in A4_ARM_CONFIGS for arm in a4_arms
+            arm not in A4_ARM_OVERRIDES for arm in a4_arms
         ):
             raise ValueError("A4 arms must be unique and use known arm names")
         if a4_mode == "runtime" and tuple(a4_arms) != ("ce_only",):
@@ -1760,11 +1760,7 @@ def expand_specs(
                                 seed=seed,
                                 protocol=protocol,
                                 run_id=protocol_id,
-                                config=str(
-                                    A4_ARM_CONFIGS[arm]
-                                    if arm
-                                    else DEFAULT_CONFIGS[method]
-                                ),
+                                config=str(DEFAULT_CONFIGS[method]),
                                 output_dir=str(attempts),
                                 run_name="attempt-0001",
                                 k=k,
@@ -1809,6 +1805,8 @@ def _materialize(spec: RunSpec, root: Path, epochs: int | None) -> Path:
     source = Path(spec.config)
     if spec.method == "a4":
         config = yaml.safe_load(source.read_text(encoding="utf-8")) or {}
+        if spec.a4_arm is not None:
+            config["objective"].update(A4_ARM_OVERRIDES[spec.a4_arm])
         inherited = (
             Path(spec.a4_warm_start).resolve().parents[1] / "config.yaml"
             if spec.a4_warm_start
@@ -3545,7 +3543,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         choices=("aligned", "runtime", "sequential-aligned"),
         default="aligned",
     )
-    parser.add_argument("--a4-arms", choices=tuple(A4_ARM_CONFIGS), nargs="+")
+    parser.add_argument("--a4-arms", choices=tuple(A4_ARM_OVERRIDES), nargs="+")
     parser.add_argument("--a4-a3-k", type=int, help="Select the paired A3 training K.")
     parser.add_argument("--a4-train-sources", type=Path)
     parser.add_argument("--a4-validation-sources", type=Path)

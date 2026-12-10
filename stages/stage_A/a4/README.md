@@ -37,11 +37,12 @@ separate trainable projections per layer. The experiment's bank was built from
 the encoder's last-layer representations; it is not a collection of distinct
 layer-specific banks as denoted by the paper's per-layer keys and values.
 
-[A4 YAML](../../../configs/stage_A/a4_symbolic_head.yaml) sets batch size,
-sequence length, epochs, learning rate, alignment weights and top-m. Its
+The [canonical A4 YAML](../../../configs/stage_A/a4_symbolic_head.yaml)
+sets the learning rate, alignment weights and retrieval defaults. It inherits
+batch size, sequence length and epochs from the shared training config. Its
 `residual_config` resolves relative to the YAML and must match the A3 checkpoint's
-model, rank, layers, activation and scale. Defaults require a 10,000-record bank
-and retrieve top-8.
+model, rank, layers, activation and scale. Defaults require a 10,000-record bank,
+retrieve top-8 and give both alignment terms weight 1.
 
 ## Inputs and data preparation
 
@@ -108,6 +109,7 @@ From the repository root, with prepared artifacts in `data/a4/`:
 ```bash
 python -m experiments.run_stage_a4 \
   --config configs/stage_A/a4_symbolic_head.yaml \
+  --data-mode aligned \
   --warm-start data/a4/a3-checkpoint.npz \
   --train-sources data/a4/train.sources.jsonl \
   --validation-sources data/a4/validation.sources.jsonl --skip-test \
@@ -121,6 +123,18 @@ Use a fresh run name. `--skip-test` leaves test sources unread; replace it with
 `--test-sources` for final testing. `--model` selects a local cache and
 `--retrieval-backend tcp` selects the service backend instead of native.
 Run `python -m experiments.run_stage_a4 --help` for overrides.
+
+For ablations in aligned mode, add the following flags to the same command.
+CE remains active in every arm.
+
+| Arm | Flags |
+| --- | --- |
+| CE only | `--key-weight 0 --value-weight 0` |
+| CE + key alignment | `--key-weight 1 --value-weight 0` |
+| CE + value alignment | `--key-weight 0 --value-weight 1` |
+
+Runtime mode uses CE only. Sequential-aligned mode requires positive weights
+for both alignment terms.
 
 Training prints task/epoch progress and a batch table of total, task and weighted
 symbolic loss plus task perplexity. `training.log_every: 1` prints every update.

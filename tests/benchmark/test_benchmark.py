@@ -283,7 +283,9 @@ def test_a4_command_uses_only_stage_a4_flags(tmp_path: Path) -> None:
 
 
 def test_a4_arms_plan_each_seed_and_rank_with_distinct_conditions(tmp_path):
-    inputs = {"a4_retrieval_backend": "tcp", "a4_arms": list(runner.A4_ARM_CONFIGS)}
+    source = runner.DEFAULT_CONFIGS["a4"]
+    base = yaml.safe_load(source.read_text())
+    inputs = {"a4_retrieval_backend": "tcp", "a4_arms": list(runner.A4_ARM_OVERRIDES)}
     for field in (*runner.A4_BANK_FIELDS, *runner.A4_ALIGNED_FIELDS):
         path = tmp_path / field
         path.write_text(field)
@@ -301,21 +303,27 @@ def test_a4_arms_plan_each_seed_and_rank_with_distinct_conditions(tmp_path):
     assert len(rows) == 16
     assert len({row["run_id"] for row in rows}) == 16
     assert len({row["condition_sha256"] for row in rows}) == 16
+    expected_weights = {
+        "ce_only": (0, 0),
+        "key_only": (1, 0),
+        "value_only": (0, 1),
+        "full": (1, 1),
+    }
+    residual = source.parent / base["residual_config"]
     for row in rows:
+        assert Path(row["config"]) == source
         assert row["a4_arm"] in row["run_id"]
         assert row["a4_data_mode"] == "aligned"
         assert row["a4_epochs"] == 2
         config = yaml.safe_load(Path(row["materialized_config"]).read_text())
-        assert Path(config["residual_config"]).is_file()
-        assert (
-            tuple(config["objective"].values())
-            == {
-                "ce_only": (0, 0),
-                "key_only": (1, 0),
-                "value_only": (0, 1),
-                "full": (1, 1),
-            }[row["a4_arm"]]
-        )
+        assert Path(config["residual_config"]) == residual
+        assert config["retrieval"] == base["retrieval"]
+        assert config["training"] == base["training"]
+        key_weight, value_weight = expected_weights[row["a4_arm"]]
+        assert config["objective"] == {
+            "key_weight": key_weight,
+            "value_weight": value_weight,
+        }
 
 
 def test_runtime_a4_command_and_result(tmp_path):
@@ -367,7 +375,7 @@ def test_runtime_a4_command_and_result(tmp_path):
 @pytest.mark.parametrize("mode", ["aligned", "runtime", "sequential-aligned"])
 def test_a4_follows_fresh_a3_runs_and_resumes_per_seed(tmp_path, monkeypatch, mode):
     from experiments import run_stage_a3
-    from experiments.run_stage_a4 import _apply_training_overrides, parse_args
+    from experiments.run_stage_a4 import _apply_config_overrides, parse_args
     from runtime.data_loader import RuntimeData, runtime_pairing_fingerprint
     from stages.stage_A.a4.config import load_config
 
@@ -505,7 +513,9 @@ def test_a4_follows_fresh_a3_runs_and_resumes_per_seed(tmp_path, monkeypatch, mo
                 else {"runtime_data": None, "task_order": order}
             )
             args = parse_args(flags)
-            effective = _apply_training_overrides(load_config(config), args)
+            effective = _apply_config_overrides(load_config(config), args)
+            weights = (effective.key_weight, effective.value_weight)
+            assert weights == ((0.0, 0.0) if mode == "runtime" else (1.0, 1.0))
             checkpoint = a3_checkpoints[effective.training.seed]
             assert args.warm_start == checkpoint
             assert effective.residual_config == checkpoint.parents[1] / "config.yaml"

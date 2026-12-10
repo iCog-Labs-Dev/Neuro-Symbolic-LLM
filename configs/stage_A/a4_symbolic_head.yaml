@@ -1,7 +1,7 @@
-
 residual_config: a3_hybrid_pc.yaml
 
 objective:
+  # CE always has weight 1.0. These weights enable both alignment losses.
   key_weight: 1.0
   value_weight: 1.0
 

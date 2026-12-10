@@ -16,7 +16,7 @@ from experiments.run_stage_a4 import (
     DEFAULT_EMBEDDINGS,
     DEFAULT_PATTERNS,
     DEFAULT_RUNTIME_CONFIG,
-    _apply_training_overrides,
+    _apply_config_overrides,
     _resolve_substrate,
     find_latest_a3_checkpoint,
     parse_args,
@@ -93,19 +93,52 @@ def test_defaults_use_a4_configuration():
     assert not hasattr(args, "comparison_steps")
 
 
-def test_effective_seed_and_epochs_round_trip(tmp_path):
+def test_effective_config_overrides_round_trip(tmp_path):
     import yaml
 
     from stages.stage_A.a4.config import load_config
 
-    args = parse_args(arguments("--seed", "879", "--epochs", "2", "--rank", "16"))
-    config = _apply_training_overrides(load_config(args.config), args)
+    args = parse_args(
+        arguments(
+            "--data-mode",
+            "aligned",
+            "--seed",
+            "879",
+            "--epochs",
+            "2",
+            "--rank",
+            "16",
+            "--key-weight",
+            "0",
+            "--value-weight",
+            "0.5",
+        )
+    )
+    config = _apply_config_overrides(load_config(args.config), args)
     assert config.training.seed == 879
     assert config.training.epochs == 2
+    assert (config.key_weight, config.value_weight) == (0.0, 0.5)
     recorded = tmp_path / "recorded.yaml"
     recorded.write_text(yaml.safe_dump(config.to_dict()))
     restored = load_config(recorded, recorded=True)
     assert restored == config
+
+
+@pytest.mark.parametrize(
+    ("flags", "weights"),
+    [
+        ((), (1.0, 1.0)),
+        (("--key-weight", "0"), (0.0, 1.0)),
+        (("--value-weight", "0"), (1.0, 0.0)),
+        (("--key-weight", "0", "--value-weight", "0"), (0.0, 0.0)),
+    ],
+)
+def test_aligned_objective_weights(flags, weights):
+    from stages.stage_A.a4.config import load_config
+
+    args = parse_args(arguments("--data-mode", "aligned", *flags))
+    config = _apply_config_overrides(load_config(args.config), args)
+    assert (config.key_weight, config.value_weight) == weights
 
 
 def test_benchmark_requires_explicit_warm_start(tmp_path, capsys):
@@ -380,6 +413,9 @@ def test_finds_newest_completed_a3_checkpoint(tmp_path):
         ("--seq-len", "1"),
         ("--learning-rate", "nan"),
         ("--max-grad-norm", "0"),
+        ("--data-mode", "aligned", "--key-weight", "-1"),
+        ("--data-mode", "aligned", "--value-weight", "nan"),
+        ("--key-weight", "1"),
         ("--max-train-blocks", "0"),
         ("--minimum-examples", "0"),
         ("--eval-batches", "0"),

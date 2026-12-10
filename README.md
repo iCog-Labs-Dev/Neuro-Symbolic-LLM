@@ -158,9 +158,14 @@ python experiments/run_stage_a3.py --K 1 2 4 8
 
 **A4 — Symbolic Head**
 
+The runner's runtime mode uses next-token CE.
+
 ```bash
 python experiments/run_stage_a4.py
 ```
+
+For the full CE and alignment objective or ablations, see the
+[A4 training instructions](stages/stage_A/a4/README.md#training).
 
 ### 3. A1/A2/A3 Benchmark Metrics and Visualizations
 

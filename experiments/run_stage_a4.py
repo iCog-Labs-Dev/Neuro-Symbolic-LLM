@@ -132,6 +132,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int)
     parser.add_argument("--seq-len", type=int)
     parser.add_argument("--learning-rate", type=float)
+    parser.add_argument(
+        "--key-weight", type=float, help="Override the key alignment weight."
+    )
+    parser.add_argument(
+        "--value-weight", type=float, help="Override the value alignment weight."
+    )
     parser.add_argument("--eval-batches", type=int)
     parser.add_argument("--log-every", type=int)
     parser.add_argument("--output-dir")
@@ -210,6 +216,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         value = getattr(args, name)
         if value is not None and (not math.isfinite(value) or value <= 0):
             parser.error(f"--{name.replace('_', '-')} must be finite and positive")
+    for name in ("key_weight", "value_weight"):
+        weight = getattr(args, name)
+        flag = "--" + name.replace("_", "-")
+        if weight is not None:
+            if not math.isfinite(weight) or weight < 0:
+                parser.error(f"{flag} must be finite and nonnegative")
+            if args.data_mode == "runtime" and weight > 0:
+                parser.error(f"{flag} must be zero in runtime mode")
     if args.retrieval_backend == "native" and (
         args.native_library is None
         or not args.native_library.is_file()
@@ -223,7 +237,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def _apply_training_overrides(config: A4Config, args: argparse.Namespace) -> A4Config:
+def _apply_config_overrides(config: A4Config, args: argparse.Namespace) -> A4Config:
     overrides = {
         name: getattr(args, name)
         for name in (
@@ -241,6 +255,10 @@ def _apply_training_overrides(config: A4Config, args: argparse.Namespace) -> A4C
     }
     return replace(
         config,
+        key_weight=config.key_weight if args.key_weight is None else args.key_weight,
+        value_weight=(
+            config.value_weight if args.value_weight is None else args.value_weight
+        ),
         training=replace(
             config.training, **overrides, jit=config.training.jit and not args.no_jit
         ),
@@ -343,7 +361,7 @@ def main(
     log.info("Embedding bank: %s", args.embeddings)
 
     config = load_config(args.config)
-    config = _apply_training_overrides(config, args)
+    config = _apply_config_overrides(config, args)
     if sequential_alignment and (config.key_weight <= 0 or config.value_weight <= 0):
         raise ValueError("Sequential alignment requires positive key and value weights")
     jax.config.update("jax_default_matmul_precision", args.precision)

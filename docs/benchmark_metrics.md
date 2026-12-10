@@ -175,8 +175,10 @@ Standalone exploratory A4 keeps the latest-checkpoint fallback.
   bank-matched alignment artifact. The default `full` arm applies both
   alignment losses. Use `--a4-arms ce_only key_only value_only full` to run
   all four arms with weights `(0, 0)`, `(1, 0)`, `(0, 1)` and `(1, 1)`.
-  Each arm has its own run ID and condition fingerprint. Each result also
-  records the frozen A3-only baseline on the same validation and test inputs.
+  Every arm starts from the canonical A4 configuration. The benchmark applies
+  ablation weights in the materialized run YAML, and each arm has its own run
+  ID and condition fingerprint. Each result also records the frozen A3-only
+  baseline on the same validation and test inputs.
 - **Sequential CE-only** uses `--a4-data-mode runtime` with the materialized
   runtime YAML, patterns and embeddings. The run records the effective seed,
   realized task order, epoch counts, per-task checkpoints and next-token evals.
