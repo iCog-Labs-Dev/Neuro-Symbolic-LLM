@@ -285,7 +285,11 @@ def test_a4_command_uses_only_stage_a4_flags(tmp_path: Path) -> None:
 def test_a4_arms_plan_each_seed_and_rank_with_distinct_conditions(tmp_path):
     source = runner.DEFAULT_CONFIGS["a4"]
     base = yaml.safe_load(source.read_text())
-    inputs = {"a4_retrieval_backend": "tcp", "a4_arms": list(runner.A4_ARM_OVERRIDES)}
+    inputs = {
+        "a4_data_mode": "aligned",
+        "a4_retrieval_backend": "tcp",
+        "a4_arms": ["ce_only", "key_only", "value_only", "full"],
+    }
     for field in (*runner.A4_BANK_FIELDS, *runner.A4_ALIGNED_FIELDS):
         path = tmp_path / field
         path.write_text(field)
@@ -326,6 +330,25 @@ def test_a4_arms_plan_each_seed_and_rank_with_distinct_conditions(tmp_path):
         }
 
 
+@pytest.mark.parametrize("arm", ["ce_only", "key_only", "value_only"])
+def test_sequential_aligned_a4_rejects_ablations_before_manifest(
+    tmp_path: Path, arm: str
+) -> None:
+    output = tmp_path / "benchmark"
+    with pytest.raises(
+        ValueError, match="Sequential-aligned A4 supports only the full arm"
+    ):
+        make_manifest(
+            output,
+            seeds=[0],
+            methods=["a4"],
+            k_values=[1],
+            rank_values=[16],
+            a4_inputs={"a4_data_mode": "sequential-aligned", "a4_arms": [arm]},
+        )
+    assert not output.exists()
+
+
 def test_runtime_a4_command_and_result(tmp_path):
     bank = {}
     for field in runner.A4_BANK_FIELDS:
@@ -339,8 +362,14 @@ def test_runtime_a4_command_and_result(tmp_path):
         k_values=[1],
         rank_values=[16],
         epochs=2,
-        a4_inputs={**bank, "a4_data_mode": "runtime", "a4_retrieval_backend": "tcp"},
+        a4_inputs={
+            **bank,
+            "a4_data_mode": "runtime",
+            "a4_arms": ["ce_only"],
+            "a4_retrieval_backend": "tcp",
+        },
     )
+    assert spec.a4_arm == "ce_only"
     warm_start = tmp_path / "a3.npz"
     runtime = tmp_path / "materialized-runtime.yaml"
     command = runner._command(
@@ -2273,6 +2302,7 @@ def test_sequential_aligned_a4_train_manifest_and_resume(
     )
     a4_inputs: dict[str, Any] = {
         "a4_data_mode": "sequential-aligned",
+        "a4_arms": ["full"],
         "a4_retrieval_backend": "tcp",
     }
     for field in (
@@ -2304,6 +2334,7 @@ def test_sequential_aligned_a4_train_manifest_and_resume(
     planned = manifest["runs"][0]
     assert planned["protocol"] == "sequential"
     assert planned["a4_data_mode"] == "sequential-aligned"
+    assert planned["a4_arm"] == "full"
     assert (
         Path(planned["a4_task_eval_sources"])
         == Path(a4_inputs["a4_task_eval_sources"]).resolve()

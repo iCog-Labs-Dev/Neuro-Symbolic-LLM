@@ -1671,6 +1671,8 @@ def expand_specs(
             raise ValueError("A4 arms must be unique and use known arm names")
         if a4_mode == "runtime" and tuple(a4_arms) != ("ce_only",):
             raise ValueError("Runtime A4 supports only the ce_only arm")
+        if a4_mode == "sequential-aligned" and tuple(a4_arms) != ("full",):
+            raise ValueError("Sequential-aligned A4 supports only the full arm")
         if a4_mode == "runtime" and any(
             a4_inputs.get(name) for name in A4_ALIGNED_FIELDS
         ):
