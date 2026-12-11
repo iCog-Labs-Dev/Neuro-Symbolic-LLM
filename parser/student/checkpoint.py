@@ -78,6 +78,10 @@ def save(
     # Save each rank's random state so a resumed run matches an uninterrupted one.
     torch.save(_rng_state(), staging / _RNG_STATE.format(rank=context.rank))
     model_state, optimizer_state = get_state_dict(model, optimizer, options=_OPTIONS)
+    if torch.cuda.is_available():
+        # Release cached GPU memory: NCCL allocates new buffers for the save
+        # outside PyTorch's cache, and can fail if the GPU looks full.
+        torch.cuda.empty_cache()
     dcp.save(
         {"model": model_state, "optimizer": optimizer_state},
         # No copy-ahead: the overlapping loader needs a GPU stream, which fails
