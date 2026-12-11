@@ -266,6 +266,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--native-library", type=Path, help="Explicit replacement native library"
     )
     measure.add_argument(
+        "--output-layout",
+        choices=("packed", "direct"),
+        help="Override the recorded native retrieval output layout (legacy default: packed)",
+    )
+    measure.add_argument(
         "--skip-transfers",
         action="store_true",
         help="Skip the separate CUDA-event copy measurement",
@@ -343,6 +348,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 warmups=args.warmups,
                 mode=args.mode,
                 native_library=args.native_library,
+                output_layout=args.output_layout,
                 profile_transfers=not args.skip_transfers,
                 allow_source_change=args.allow_source_change,
             )

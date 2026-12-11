@@ -237,11 +237,412 @@ def test_only_own_gpu_process_is_allowed(monkeypatch, pids, allowed):
         {"samples": 2, "batches": 3},
         {"warmups": 0},
         {"mode": "invalid"},
+        {"output_layout": "invalid"},
     ],
 )
 def test_invalid_settings_fail_before_loading_models(tmp_path, settings):
     with pytest.raises(ValueError):
         measure_latency(tmp_path, **settings)
+
+
+@pytest.mark.parametrize(
+    ("settings", "recorded", "layout"),
+    [
+        ({}, {}, "packed"),
+        ({}, {"output_layout": "direct"}, "direct"),
+        ({"output_layout": "packed"}, {"output_layout": "direct"}, "packed"),
+        ({"output_layout": "direct"}, {"output_layout": "packed"}, "direct"),
+    ],
+)
+def test_latency_saves_replay_output_layout(
+    tmp_path, monkeypatch, settings, recorded, layout
+):
+    import numpy as np
+    import yaml
+
+    from stages.stage_A.a4 import benchmark, training
+
+    run = tmp_path / "run"
+    run.mkdir()
+    library = run / "retrieval.so"
+    library.write_bytes(b"native library")
+    checkpoint = run / "a4-final.npz"
+    checkpoint.write_bytes(b"checkpoint")
+    meta = {
+        "retrieval": recorded,
+        "native_library_sha256": digest(library),
+    }
+    metadata = json.dumps(meta)
+    (run / "meta.json").write_text(metadata)
+    checkpoint_sha256 = digest(checkpoint)
+
+    @contextmanager
+    def replay(selected, **options):
+        assert selected == run
+        assert options["output_layout"] == settings.get("output_layout")
+        assert options["native_library"] is None
+        assert options["allow_sequential_aligned"]
+
+        def retrieve(queries):
+            return queries
+
+        retrieve.info = {"output_layout": layout}
+        vector = np.array([1.0], dtype=np.float32)
+        yield SimpleNamespace(
+            config=SimpleNamespace(
+                training=SimpleNamespace(model="tiny", batch_size=1, seed=1, seq_len=2),
+                top_m=1,
+            ),
+            data=SimpleNamespace(
+                train=np.array([[1, 2]], dtype=np.int32),
+                train_mask=None,
+                batch_labels=lambda _: (np.array([[0, 1]]), np.array([0])),
+            ),
+            bank=SimpleNamespace(
+                records=[SimpleNamespace(key_vector=vector, val_vector=vector)],
+                input_snapshot_sha256="bank",
+            ),
+            model=SimpleNamespace(continuous=SimpleNamespace(layers=(0,))),
+            arguments=SimpleNamespace(precision="highest", native_library=library),
+            metadata=meta,
+            result={},
+            frozen=None,
+            optimizer=None,
+            params=None,
+            state=None,
+            retriever=retrieve,
+            checkpoint_sha256=checkpoint_sha256,
+            changed_sources=[],
+        )
+
+    monkeypatch.setattr(benchmark, "require_idle_gpu", lambda: None)
+    monkeypatch.setattr(benchmark, "checkpoint_replay", replay)
+    monkeypatch.setattr(training, "make_train_step", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        benchmark,
+        "_paired_samples",
+        lambda *args, **kwargs: [
+            {
+                "step_seconds": 0.01,
+                "full_round_trip_seconds": 0.001,
+                "cpu_index_seconds": 0.0005,
+                "bridge_breakdown_seconds": {},
+                "model_breakdown_seconds": {},
+                "query_bytes": 4,
+                "result_bytes": 16,
+            }
+        ],
+    )
+    output = measure_latency(
+        run,
+        output=tmp_path / "latency",
+        samples=1,
+        batches=1,
+        warmups=1,
+        mode="deployment",
+        profile_transfers=False,
+        **settings,
+    )
+    result = json.loads((output / "result.json").read_text())
+    config = yaml.safe_load((output / "config.yaml").read_text())
+    assert (
+        result["output_layout"]
+        == result["retrieval_backend"]["output_layout"]
+        == layout
+    )
+    assert config["output_layout"] == layout
+    assert result["checkpoint_sha256"] == digest(checkpoint) == checkpoint_sha256
+    assert result["measurement_native_library_sha256"] == meta["native_library_sha256"]
+    assert (run / "meta.json").read_text() == metadata
+
+
+def test_sequential_aligned_latency_replays_task_batches_in_both_modes(
+    tmp_path, monkeypatch
+):
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    import yaml
+
+    from stages.stage_A.a4 import benchmark, training
+    from stages.stage_A.a4.data import AlignmentTask, SequentialAlignmentData
+
+    task_blocks = (
+        [[1, 2, 0], [2, 3, 4], [3, 4, 0]],
+        [[4, 5, 6], [5, 6, 0]],
+        [[6, 7, 0]],
+    )
+    tasks = []
+    expected_targets = {}
+    for index, rows in enumerate(task_blocks):
+        blocks = np.array(rows, dtype=np.int32)
+        targets = np.array([(1, row[0] + index) for row in rows], dtype=np.int32)
+        tasks.append(
+            AlignmentTask(f"task-{index}", 1, blocks, blocks != 0, targets, ())
+        )
+        expected_targets.update(zip(blocks[:, 0], targets[:, 1], strict=True))
+    data = SequentialAlignmentData(
+        tuple(tasks), tasks[0].train_blocks, tasks[0].train_mask, None, None, {}, {}
+    )
+    model_params = {"symbolic": {}, "value": {}}
+    optimizer_state = {"step": jnp.asarray(7)}
+    deployment_labels = []
+    trained_rows = []
+    sampled_inputs = {}
+
+    def make_step(*args, detach_alignment_states):
+        assert detach_alignment_states
+
+        def step(params, state, ids, positions, targets, mask):
+            assert params is model_params and state is optimizer_state
+            expected = [expected_targets[row[0]] for row in np.asarray(ids)]
+            np.testing.assert_array_equal(targets, expected)
+            np.testing.assert_array_equal(mask, ids != 0)
+            np.testing.assert_array_equal(
+                positions, np.column_stack((np.arange(len(ids)), np.ones(len(ids))))
+            )
+            trained_rows.extend(np.asarray(ids).tolist())
+            return params, {"step": state["step"] + 1}, {}, True
+
+        return step
+
+    def compute_loss(logits, labels, *, losses):
+        assert losses == ("CE",)
+        jax.debug.callback(
+            lambda rows: deployment_labels.extend(rows.tolist()), labels, ordered=True
+        )
+        return jnp.asarray(1.0)
+
+    continuous = SimpleNamespace(
+        layers=(0,),
+        clean_pass=lambda ids: (ids, None),
+        predict_latents=lambda _frozen, clean: clean,
+        sub=SimpleNamespace(compute_loss=compute_loss),
+    )
+    library = tmp_path / "native.so"
+    library.write_bytes(b"library")
+
+    @contextmanager
+    def replay(run, **options):
+        assert options["allow_sequential_aligned"]
+        assert options["output_layout"] == "direct"
+
+        def retrieve(queries):
+            return queries
+
+        retrieve.info = {"output_layout": "direct"}
+        protocol = {"training_state_source": TRAINING_STATE_SOURCE}
+        vector = np.array([1.0], dtype=np.float32)
+        yield SimpleNamespace(
+            config=SimpleNamespace(
+                training=SimpleNamespace(model="tiny", seed=3, batch_size=2, seq_len=3),
+                top_m=1,
+            ),
+            data=data,
+            bank=SimpleNamespace(
+                records=[SimpleNamespace(key_vector=vector, val_vector=vector)],
+                input_snapshot_sha256="bank",
+            ),
+            model=SimpleNamespace(
+                continuous=continuous,
+                forward_at_latents=lambda *_args: SimpleNamespace(logits=None),
+            ),
+            params=model_params,
+            state=optimizer_state,
+            optimizer=object(),
+            frozen=None,
+            arguments=SimpleNamespace(native_library=library, precision="highest"),
+            metadata={**protocol, "native_library_sha256": digest(library)},
+            result=protocol,
+            changed_sources=[],
+            checkpoint_sha256="fixed",
+            retriever=retrieve,
+        )
+
+    def sample(phase, invoke, _bridge, _retriever, selected, *_args, **_kwargs):
+        sampled_inputs[phase] = selected
+        for batch in selected:
+            invoke(phase, batch)
+        return [
+            {
+                "step_seconds": 0.01,
+                "full_round_trip_seconds": 0.001,
+                "cpu_index_seconds": 0.0005,
+                "bridge_breakdown_seconds": {},
+                "model_breakdown_seconds": {},
+                "query_bytes": 4,
+                "result_bytes": 16,
+            }
+        ]
+
+    monkeypatch.setattr(benchmark, "require_idle_gpu", lambda: None)
+    monkeypatch.setattr(benchmark, "checkpoint_replay", replay)
+    monkeypatch.setattr(training, "make_train_step", make_step)
+    monkeypatch.setattr(benchmark, "_paired_samples", sample)
+    output = measure_latency(
+        tmp_path,
+        output=tmp_path / "latency",
+        samples=4,
+        batches=4,
+        warmups=1,
+        output_layout="direct",
+        profile_transfers=False,
+    )
+    result = json.loads((output / "result.json").read_text())
+    config = yaml.safe_load((output / "config.yaml").read_text())
+    assert [row["mode"] for row in result["reports"]] == ["training", "deployment"]
+    assert (
+        config["batch_tasks"]
+        == result["batch_tasks"]
+        == ["task-0", "task-1", "task-2", "task-0"]
+    )
+    assert sampled_inputs["training"] is sampled_inputs["deployment"]
+    assert [len(batch[0]) for batch in sampled_inputs["training"]] == [2, 2, 1, 1]
+    np.testing.assert_array_equal(sorted(trained_rows), sorted(sum(task_blocks, [])))
+    np.testing.assert_array_equal(
+        deployment_labels, np.where(np.array(trained_rows) != 0, trained_rows, -100)
+    )
+    assert int(optimizer_state["step"]) == 7
+
+
+@pytest.mark.parametrize(
+    ("recorded", "override", "expected", "mode", "allow_sequential", "failure"),
+    [
+        ({}, None, "packed", "aligned", False, None),
+        ({"output_layout": "direct"}, None, "direct", "sequential-aligned", True, None),
+        (
+            {"output_layout": "packed"},
+            "direct",
+            "direct",
+            "sequential-aligned",
+            True,
+            None,
+        ),
+        ({"output_layout": "direct"}, "packed", "packed", "aligned", False, None),
+        (
+            {},
+            None,
+            None,
+            "sequential-aligned",
+            False,
+            "diagnostics require an aligned run",
+        ),
+        (
+            {},
+            None,
+            None,
+            "runtime",
+            True,
+            "latency requires an aligned or sequential-aligned run",
+        ),
+        ({}, None, None, "sequential-aligned", True, "Replay data differs"),
+    ],
+)
+def test_checkpoint_replay_passes_effective_layout_to_native_factory(
+    tmp_path, monkeypatch, recorded, override, expected, mode, allow_sequential, failure
+):
+    from unittest.mock import Mock
+
+    import jax
+
+    import residual
+    from stages.stage_A import a3
+    from stages.stage_A.a4 import checkpoint, config, data, replay
+    from symbolic_memory import bank
+    from symbolic_memory.native_bridge import NativeJaxRetriever
+
+    library = tmp_path / "retrieval.so"
+    config_path = tmp_path / "residual.yaml"
+    meta = {
+        "retrieval_backend": "native",
+        "retrieval": {**recorded, "return_mode": "event"},
+        "source_sha256": {},
+        "native_library_sha256": "same-digest",
+        "residual_config_sha256": "same-digest",
+        "bank_snapshot": "bank",
+        "layers": [0],
+        "training_arguments": {
+            "native_library": str(library),
+            "patterns": "patterns",
+            "embeddings": "embeddings",
+            "precision": "highest",
+            "mork_url": "mock",
+            "data_mode": mode,
+        },
+    }
+    saved = {
+        "status.json": {"stage": "A4", "status": "completed"},
+        "results.json": {"stage": "A4"},
+        "meta.json": meta,
+        "data.json": {},
+    }
+    monkeypatch.setattr(replay, "read_json", lambda path: saved[path.name])
+    monkeypatch.setattr(replay, "digest", lambda _path: "same-digest")
+    monkeypatch.setattr(jax, "devices", lambda: [SimpleNamespace(platform="gpu")])
+    training = SimpleNamespace(jit=True, seed=0, model="tiny", seq_len=2, batch_size=1)
+    monkeypatch.setattr(
+        config,
+        "load_config",
+        lambda *a, **kw: SimpleNamespace(
+            training=training,
+            residual_config=config_path,
+            minimum_templates=1,
+            top_m=8,
+        ),
+    )
+    adapter = SimpleNamespace(rank=1, activation="identity", scale=1)
+    monkeypatch.setattr(
+        config,
+        "load_residual_config",
+        lambda _path: SimpleNamespace(adapter=adapter, objective=None),
+    )
+    monkeypatch.setattr(residual, "ResidualAdapter", lambda *_args: adapter)
+    monkeypatch.setattr(a3, "A3Model", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(replay, "checkpoint_weights", lambda *_args: ({}, {}, {}))
+    monkeypatch.setattr(checkpoint, "restore_a3_weights", lambda *_args: None)
+
+    def load_data(args, *_args):
+        assert args.data_mode == mode
+        if mode == "sequential-aligned":
+            provenance = {"task_order": ["changed"]} if failure else {}
+            return data.SequentialAlignmentData(
+                (), None, None, None, None, provenance, {}
+            )
+        return SimpleNamespace(provenance={})
+
+    monkeypatch.setattr(data, "load_data", load_data)
+    loaded_bank = SimpleNamespace(input_snapshot_sha256="bank", records=[object()])
+    monkeypatch.setattr(bank, "load_bank", lambda *_args: loaded_bank)
+
+    # Stop at native construction so no GPU, MORK server or real library is needed.
+    factory = Mock(side_effect=RuntimeError("native factory reached"))
+    monkeypatch.setattr(NativeJaxRetriever, "from_mork", factory)
+    with (
+        pytest.raises(
+            ValueError if failure else RuntimeError,
+            match=failure or "native factory reached",
+        ),
+        replay.checkpoint_replay(
+            tmp_path,
+            output_layout=override,
+            substrate=SimpleNamespace(architecture=object(), tokenizer=object()),
+            allow_sequential_aligned=allow_sequential,
+        ),
+    ):
+        pytest.fail("Mocked native factory should stop replay")
+    if failure:
+        factory.assert_not_called()
+        return
+    factory.assert_called_once_with(
+        loaded_bank,
+        server_url="mock",
+        library_path=library,
+        top_m=8,
+        max_queries=1024,
+        output_layout=expected,
+        return_mode="event",
+    )
+    assert meta["retrieval"] == {**recorded, "return_mode": "event"}
 
 
 class HostSchedule:

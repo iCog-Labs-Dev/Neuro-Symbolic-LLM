@@ -167,9 +167,11 @@ def checkpoint_replay(
     run: Path,
     *,
     native_library: Path | None = None,
+    output_layout: str | None = None,
     allow_source_change: bool = False,
     substrate: Any = None,
     internal_metrics: bool = False,
+    allow_sequential_aligned: bool = False,
 ) -> Iterator[A4Replay]:
     status, result = read_json(run / "status.json"), read_json(run / "results.json")
     if (
@@ -191,7 +193,14 @@ def checkpoint_replay(
         raise ValueError("Latency measurement requires a native-backend A4 run")
     original = training_arguments(meta, native_library=native_library)
     mode = getattr(original, "data_mode", "aligned")
-    if not internal_metrics and mode != "aligned":
+    supported_modes = (
+        {"aligned", "sequential-aligned"} if allow_sequential_aligned else {"aligned"}
+    )
+    if not internal_metrics and mode not in supported_modes:
+        if allow_sequential_aligned:
+            raise ValueError(
+                "A4 latency requires an aligned or sequential-aligned run with source provenance"
+            )
         raise ValueError("A4 diagnostics require an aligned run with source provenance")
 
     import jax
@@ -206,7 +215,7 @@ def checkpoint_replay(
     from stages.stage_A.a3 import A3Model
     from stages.stage_A.a4.checkpoint import restore_a3_weights, unpack_head_params
     from stages.stage_A.a4.config import load_config, load_residual_config
-    from stages.stage_A.a4.data import load_data
+    from stages.stage_A.a4.data import SequentialAlignmentData, load_data
     from stages.stage_A.a4.model import A4Model
     from stages.stage_A.a4.training import init_params, residual_fingerprint
     from symbolic_memory.bank import load_bank
@@ -286,6 +295,12 @@ def checkpoint_replay(
         data = runtime_data
     else:
         aligned_data = load_data(original, substrate.tokenizer, bank, config.training)
+        if mode == "sequential-aligned" and not isinstance(
+            aligned_data, SequentialAlignmentData
+        ):
+            raise ValueError(
+                "Sequential-aligned replay requires task-specific alignment data"
+            )
         provenance = aligned_data.provenance
         data = aligned_data
     if _data_identity(provenance) != _data_identity(read_json(run / "data.json")):
@@ -319,7 +334,11 @@ def checkpoint_replay(
                     max_queries=max(
                         1024, config.training.batch_size * config.training.seq_len
                     ),
-                    output_layout=backend.get("output_layout", "packed"),
+                    output_layout=(
+                        backend.get("output_layout", "packed")
+                        if output_layout is None
+                        else output_layout
+                    ),
                     return_mode=backend.get("return_mode", "sync"),
                 )
             )

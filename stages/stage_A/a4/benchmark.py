@@ -170,6 +170,30 @@ def _transfer_samples(mode, invoke, retriever, batches, primary, warmups, layer_
     return rows
 
 
+def _sequential_latency_batches(tasks, batch_size, seed, count):
+    """Sample fixed batches across tasks using each task's first-epoch order."""
+    import numpy as np
+
+    orders = [
+        np.random.default_rng(np.random.SeedSequence([seed, index, 0])).permutation(
+            len(task.train_blocks)
+        )
+        for index, task in enumerate(tasks)
+    ]
+    selected, task_names = [], []
+    for start in range(0, max(map(len, orders), default=0), batch_size):
+        for task, order in zip(tasks, orders, strict=True):
+            indices = order[start : start + batch_size]
+            if len(indices):
+                selected.append(task.batch_inputs(indices))
+                task_names.append(task.name)
+                if len(selected) == count:
+                    return selected, task_names
+    raise ValueError(
+        "Not enough task-specific examples for the requested distinct batches"
+    )
+
+
 def measure_latency(
     run: Path,
     *,
@@ -179,6 +203,7 @@ def measure_latency(
     warmups: int = 10,
     mode: str = "both",
     native_library: Path | None = None,
+    output_layout: str | None = None,
     profile_transfers: bool = True,
     allow_source_change: bool = False,
     substrate: Any = None,
@@ -190,6 +215,8 @@ def measure_latency(
         )
     if mode not in {"training", "deployment", "both"}:
         raise ValueError("Unsupported measurement mode")
+    if output_layout not in (None, "packed", "direct"):
+        raise ValueError("output_layout must be packed or direct")
     run = run.resolve(strict=True)
     output = output or run / "evaluation" / time.strftime(
         "latency-%Y%m%d-%H%M%S", time.gmtime()
@@ -206,6 +233,7 @@ def measure_latency(
     import numpy as np
 
     from stages.results import RunWriter
+    from stages.stage_A.a4.data import SequentialAlignmentData
     from stages.stage_A.a4.training import make_train_step
 
     with ExitStack() as runtime:
@@ -213,11 +241,14 @@ def measure_latency(
             checkpoint_replay(
                 run,
                 native_library=native_library,
+                output_layout=output_layout,
                 allow_source_change=allow_source_change,
                 substrate=substrate,
+                allow_sequential_aligned=True,
             )
         )
         config = replay.config
+        effective_layout = replay.retriever.info["output_layout"]
         state_comparison = training_state_comparison(
             replay.metadata,
             replay.result,
@@ -225,8 +256,31 @@ def measure_latency(
             allow_source_change=allow_source_change,
         )
         batch_size = config.training.batch_size
-        if len(replay.data.train) < batches * batch_size:
-            raise ValueError("Not enough examples for the requested distinct batches")
+        sequential = isinstance(replay.data, SequentialAlignmentData)
+        if sequential:
+            selected, batch_tasks = _sequential_latency_batches(
+                replay.data.tasks, batch_size, config.training.seed, batches
+            )
+        else:
+            if len(replay.data.train) < batches * batch_size:
+                raise ValueError(
+                    "Not enough examples for the requested distinct batches"
+                )
+            order = np.random.default_rng(config.training.seed).permutation(
+                len(replay.data.train)
+            )
+            selected, batch_tasks = [], []
+            for index in range(batches):
+                indices = order[index * batch_size : (index + 1) * batch_size]
+                positions, targets = replay.data.batch_labels(indices)
+                ids = replay.data.train[indices]
+                mask = (
+                    np.ones_like(ids, dtype=bool)
+                    if replay.data.train_mask is None
+                    else replay.data.train_mask[indices]
+                )
+                selected.append((ids, positions, targets, mask))
+        selected = [tuple(map(jnp.asarray, batch)) for batch in selected]
         step = make_train_step(
             replay.model,
             replay.frozen,
@@ -234,6 +288,7 @@ def measure_latency(
             jnp.asarray(np.stack([row.key_vector for row in replay.bank.records])),
             jnp.asarray(np.stack([row.val_vector for row in replay.bank.records])),
             config,
+            detach_alignment_states=sequential,
         )
 
         @jax.jit
@@ -247,24 +302,6 @@ def measure_latency(
                 forward.logits, jnp.where(mask, ids, -100), losses=("CE",)
             )
 
-        order = np.random.default_rng(config.training.seed).permutation(
-            len(replay.data.train)
-        )
-        selected = []
-        for index in range(batches):
-            indices = order[index * batch_size : (index + 1) * batch_size]
-            positions, targets = replay.data.batch_labels(indices)
-            mask = (
-                np.ones_like(replay.data.train[indices], dtype=bool)
-                if replay.data.train_mask is None
-                else replay.data.train_mask[indices]
-            )
-            selected.append(
-                tuple(
-                    jnp.asarray(value)
-                    for value in (replay.data.train[indices], positions, targets, mask)
-                )
-            )
         jax.block_until_ready((replay.params, replay.state, selected))
 
         def invoke(phase, batch):
@@ -288,10 +325,12 @@ def measure_latency(
                     "training_state_source": state_comparison,
                     "samples": samples,
                     "batches": batches,
+                    **({"batch_tasks": batch_tasks} if sequential else {}),
                     "warmups": warmups,
                     "mode": mode,
                     "profile_transfers": profile_transfers,
                     "native_library": str(native_library) if native_library else None,
+                    "output_layout": effective_layout,
                     "allow_source_change": allow_source_change,
                 }
             )
@@ -359,10 +398,12 @@ def measure_latency(
                     "model": config.training.model,
                     "precision": replay.arguments.precision,
                     "top_m": config.top_m,
+                    **({"batch_tasks": batch_tasks} if sequential else {}),
                     "batch_size": batch_size,
                     "seq_len": config.training.seq_len,
                     "layers": list(replay.model.continuous.layers),
                     "retrieval_backend": replay.retriever.info,
+                    "output_layout": effective_layout,
                     "measurement_source_sha256": digest(Path(__file__).resolve()),
                     "training_native_library_sha256": replay.metadata[
                         "native_library_sha256"

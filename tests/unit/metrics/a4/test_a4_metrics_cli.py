@@ -250,8 +250,16 @@ def test_measurement_run_selection_is_explicit(arguments):
     assert error.value.code == 2
 
 
+@pytest.mark.parametrize(
+    ("flags", "layout"),
+    [
+        ((), None),
+        (("--output-layout", "packed"), "packed"),
+        (("--output-layout", "direct"), "direct"),
+    ],
+)
 def test_measurement_command_dispatches_without_retraining(
-    monkeypatch, timing_file, capsys
+    monkeypatch, timing_file, capsys, flags, layout
 ):
     from stages.stage_A.a4 import benchmark
 
@@ -262,8 +270,12 @@ def test_measurement_command_dispatches_without_retraining(
         return timing_file.parent
 
     monkeypatch.setattr(benchmark, "measure_latency", measure)
-    assert main(["measure-latency", str(timing_file.parent), "--samples", "20"]) == 0
+    assert (
+        main(["measure-latency", str(timing_file.parent), "--samples", "20", *flags])
+        == 0
+    )
     assert calls[0][1]["samples"] == 20
+    assert calls[0][1]["output_layout"] == layout
     assert calls[0][1]["profile_transfers"]
     assert "CUDA copy intervals only" in capsys.readouterr().out
 
