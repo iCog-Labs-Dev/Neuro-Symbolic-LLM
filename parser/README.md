@@ -192,6 +192,18 @@ training, evaluation):
 python -m parser.semantic e2e --input data/source.jsonl --output-dir models/semantic_document_parser
 ```
 
+Train the student:
+
+```bash
+python -m parser.student.train --train-file data/train.jsonl --val-file data/val.jsonl \
+    --config configs/parser_config/student_config.yaml --method lora --output-dir models/student
+```
+
+With two or more GPUs it starts one process per GPU (ddp, or fsdp for a full
+fine-tune that does not fit one GPU); set `--parallel` to choose. A checkpoint
+is saved every 50 updates or 30 minutes (`checkpoint_every_*` in the config);
+rerun the same command to resume from it, or add `--no-resume` to start over.
+
 Convert the results for the miner:
 
 ```bash

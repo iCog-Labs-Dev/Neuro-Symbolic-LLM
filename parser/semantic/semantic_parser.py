@@ -62,6 +62,10 @@ class ModelGenerationError(RuntimeError):
     """Raised when a model backend cannot generate usable output."""
 
 
+class ModelOutputTruncatedError(ModelGenerationError):
+    """Raised when the model's answer for one document hits the token limit."""
+
+
 # ── Configuration ──────────────────────────────────────────────────────────────
 
 PARSER_VERSION: Final = "1.0.0"
@@ -727,7 +731,7 @@ class _BaseSemanticParser:
             else:
                 output = self._generate_text(prompt)
         except OutputTruncatedError as error:
-            raise ModelGenerationError(
+            raise ModelOutputTruncatedError(
                 f"{self.parser_role} parser failed with model {self.model_name!r}: "
                 f"{error}"
             ) from error

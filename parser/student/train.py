@@ -13,15 +13,18 @@ by one backward pass through the transformer per training batch.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
+import os
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as functional
 import yaml
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, DistributedSampler
 from transformers import AutoModelForCausalLM, AutoTokenizer, get_scheduler
 
 from parser.semantic.dataset import (
@@ -31,6 +34,7 @@ from parser.semantic.dataset import (
     validate_student_pair,
     verify_split_overlap,
 )
+from parser.student import checkpoint, distributed
 from parser.student.student_prompt import STUDENT_PROMPT
 
 if TYPE_CHECKING:
@@ -368,9 +372,11 @@ def standard_causal_lm_step(
 
     labels = batch["labels"]
     shifted_labels = labels[:, 1:]
-    shifted_logits = outputs.logits[:, :-1, :]
+    predictions = outputs.logits[:, :-1, :].argmax(dim=-1)
 
-    predictions = shifted_logits.argmax(dim=-1)
+    # Drop the model's logits before backward; autograd keeps only the
+    # float32 copy the loss needs.
+    del outputs
 
     mask = shifted_labels != -100
 
@@ -395,13 +401,19 @@ def save_model(
     tokenizer,
     output_dir: str,
     metadata: dict,
+    *,
+    state_dict: dict | None = None,
 ) -> None:
-    """Save model, tokenizer and training metadata."""
+    """Save model, tokenizer and training metadata.
+
+    ``state_dict`` replaces the model's own weights, e.g. the full weights
+    gathered from fsdp shards.
+    """
 
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
 
-    model.save_pretrained(output_path)
+    model.save_pretrained(output_path, state_dict=state_dict)
     tokenizer.save_pretrained(output_path)
 
     with open(
@@ -414,7 +426,8 @@ def save_model(
     print(f"\n  Model saved to: {output_dir}")
     print("  Files saved:")
 
-    for file_path in sorted(output_path.iterdir()):
+    # List files only; the checkpoint folder is deleted after saving.
+    for file_path in sorted(path for path in output_path.iterdir() if path.is_file()):
         size = file_path.stat().st_size / 1024
 
         if size > 1024:
@@ -467,12 +480,109 @@ def evaluate(
 # ---------------------------------------------------------------------
 
 
+def _positive_int(settings: dict, key: str, default: int) -> int:
+    value = settings.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{key} must be a positive integer")
+    return int(value)
+
+
+def _non_negative_number(settings: dict, key: str, default: float) -> float:
+    value = settings.get(key, default)
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not math.isfinite(value)
+        or value < 0
+    ):
+        raise ValueError(f"{key} must be a non-negative number (0 disables it)")
+    return float(value)
+
+
+def _shard_with_fsdp(model, context: distributed.ParallelContext):
+    """Shard each transformer block, then the rest, across the GPUs (FSDP2)."""
+    from torch.distributed.fsdp import fully_shard
+
+    block_names = set(getattr(model, "_no_split_modules", None) or [])
+    blocks = [
+        module for module in model.modules() if type(module).__name__ in block_names
+    ]
+    if not blocks:
+        raise NotImplementedError(
+            f"fsdp needs the transformer block class of {type(model).__name__}; "
+            "the model does not declare _no_split_modules"
+        )
+    for block in blocks:
+        fully_shard(block)
+    fully_shard(model)
+    return model
+
+
+def _training_device(model, method: str) -> torch.device:
+    """Return where single-process batches go (layers may span GPUs)."""
+    if method == "lora":
+        return _get_input_device(model)
+
+    model_device = getattr(model, "device", None)
+
+    if model_device is None:
+        try:
+            model_device = next(model.parameters()).device
+        except StopIteration:
+            model_device = torch.device("cpu")
+
+    return torch.device(model_device)
+
+
 def train(
     train_file: str = "data/student_train.jsonl",
     config_path: str = "configs/parser_config/student_config.yaml",
     output_dir: str | None = None,
     method: str = "full",
     val_file: str | None = None,
+    *,
+    parallel: str | None = None,
+    resume: bool = True,
+) -> str:
+    """Train the student on the available hardware.
+
+    With two or more GPUs this starts one process per GPU (see
+    ``parser.student.distributed``) and returns once they finish. A training
+    checkpoint is written regularly; rerunning the same command after a crash
+    resumes from it unless ``resume`` is False.
+    """
+    context = distributed.initialize()
+    try:
+        with contextlib.ExitStack() as stack:
+            if not context.is_main:
+                # One progress log is enough; other ranks still report errors.
+                devnull = stack.enter_context(open(os.devnull, "w", encoding="utf-8"))
+                stack.enter_context(contextlib.redirect_stdout(devnull))
+            output = _train(
+                context,
+                train_file=train_file,
+                config_path=config_path,
+                output_dir=output_dir,
+                method=method,
+                val_file=val_file,
+                parallel=parallel,
+                resume=resume,
+            )
+    finally:
+        distributed.shutdown(context)
+    return output
+
+
+def _train(
+    context: distributed.ParallelContext,
+    *,
+    train_file: str,
+    config_path: str,
+    output_dir: str | None,
+    method: str,
+    val_file: str | None,
+    parallel: str | None,
+    resume: bool,
 ) -> str:
     config = load_config(config_path)
 
@@ -493,10 +603,6 @@ def train(
     if not isinstance(manifest, str) or not manifest.strip():
         raise ValueError("Document training requires ontology_bundle_manifest")
 
-    catalog, _ = load_manifest_catalog(Path(manifest))
-
-    training_prompt_version = _catalog_training_prompt_version(catalog)
-
     base_model = config["student"]["base_model"]
     val_split = config["data"]["val_split"]
 
@@ -508,41 +614,71 @@ def train(
     train_cfg = config["training"]
     lora_cfg = config.get("lora", {})
 
-    accumulation_steps = train_cfg.get(
-        "gradient_accumulation_steps",
-        1,
+    accumulation_steps = _positive_int(train_cfg, "gradient_accumulation_steps", 1)
+    chunk_size = _positive_int(train_cfg, "loss_chunk_size", 128)
+    checkpoint_every_updates = train_cfg.get("checkpoint_every_updates", 50)
+
+    if (
+        isinstance(checkpoint_every_updates, bool)
+        or not isinstance(checkpoint_every_updates, int)
+        or checkpoint_every_updates < 0
+    ):
+        raise ValueError(
+            "checkpoint_every_updates must be a non-negative integer (0 disables it)"
+        )
+
+    checkpoint_every_minutes = _non_negative_number(
+        train_cfg, "checkpoint_every_minutes", 30
     )
-
-    if (
-        isinstance(accumulation_steps, bool)
-        or not isinstance(accumulation_steps, int)
-        or accumulation_steps < 1
-    ):
-        raise ValueError("gradient_accumulation_steps must be a positive integer")
-
-    chunk_size = train_cfg.get("loss_chunk_size", 128)
-
-    if (
-        isinstance(chunk_size, bool)
-        or not isinstance(chunk_size, int)
-        or chunk_size < 1
-    ):
-        raise ValueError("loss_chunk_size must be a positive integer")
+    requested = distributed.validate_strategy(
+        parallel if parallel is not None else train_cfg.get("parallel", "auto")
+    )
 
     bf16 = train_cfg.get("bf16", False)
 
     if not isinstance(bf16, bool):
         raise ValueError("bf16 must be a boolean")
 
+    if output_dir is None:
+        output_dir = config["student"]["output_dir"]
+
+    # Two or more GPUs: hand the run to one process per GPU.
+    if not context.distributed:
+        processes = distributed.processes_to_launch(requested)
+        if processes > 1:
+            arguments = [
+                "--train-file",
+                str(train_file),
+                "--config",
+                str(config_path),
+                "--output-dir",
+                str(output_dir),
+                "--method",
+                method,
+                "--parallel",
+                requested,
+            ]
+            if val_file is not None:
+                arguments += ["--val-file", str(val_file)]
+            if not resume:
+                arguments.append("--no-resume")
+            distributed.launch(processes, arguments)
+            return output_dir
+
+    catalog, _ = load_manifest_catalog(Path(manifest))
+
+    training_prompt_version = _catalog_training_prompt_version(catalog)
+
     use_bf16 = bf16 and torch.cuda.is_available() and torch.cuda.is_bf16_supported()
 
     if bf16 and not use_bf16:
         print("  BF16 is unavailable on the current device; using float32")
 
-    if output_dir is None:
-        output_dir = config["student"]["output_dir"]
+    seed = train_cfg.get("seed", 42)
+    torch.manual_seed(seed)
 
-    torch.manual_seed(train_cfg.get("seed", 42))
+    # Split accumulation across GPUs; rounded up when it does not divide evenly.
+    local_accumulation = max(1, math.ceil(accumulation_steps / context.world_size))
 
     # Training header.
     print("\n" + "=" * 70)
@@ -553,6 +689,13 @@ def train(
     print(f"  Base model:      {base_model}")
     print(f"  Training data:   {train_file}")
     print(f"  Output dir:      {output_dir}")
+    print(f"  Processes:       {context.world_size} ({context.device.type})")
+
+    if accumulation_steps % context.world_size:
+        print(
+            f"  Note: {accumulation_steps} accumulation steps do not split evenly "
+            f"over {context.world_size} GPUs; each GPU uses {local_accumulation}"
+        )
 
     if method == "lora":
         print("  Loss computation: " "Chunked selective supervised-token projection")
@@ -576,7 +719,7 @@ def train(
             train_ratio=1 - val_split,
             val_ratio=val_split,
             test_ratio=0,
-            seed=train_cfg.get("seed", 42),
+            seed=seed,
         )
 
     verify_split_overlap(train_pairs, val_pairs, [])
@@ -639,29 +782,123 @@ def train(
 
     collator = StudentBatchCollator(tokenizer.pad_token_id)
 
-    # STEP 4: Create dataloaders.
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=train_cfg["batch_size"],
-        shuffle=True,
-        collate_fn=collator,
+    # Dataloaders. Sample order depends only on seed and epoch, so a resumed run
+    # sees the same order.
+    effective_batch = train_cfg["batch_size"] * local_accumulation * context.world_size
+    print(f"  Examples per optimizer update: {effective_batch}")
+
+    shuffle_generator = torch.Generator()
+    loader_options = {
+        "batch_size": train_cfg["batch_size"],
+        "collate_fn": collator,
+        "pin_memory": context.device.type == "cuda",
+    }
+
+    if context.distributed:
+        train_sampler = DistributedSampler(
+            train_dataset,
+            num_replicas=context.world_size,
+            rank=context.rank,
+            shuffle=True,
+            seed=seed,
+        )
+        # Own generator, so starting an epoch does not draw from the global
+        # random state that dropout uses (needed for an exact resume).
+        train_loader = DataLoader(
+            train_dataset,
+            sampler=train_sampler,
+            generator=shuffle_generator,
+            **loader_options,
+        )
+        # Like the training sampler, this repeats up to (GPUs - 1) examples so
+        # every GPU runs the same number of batches.
+        val_loader = DataLoader(
+            val_dataset,
+            sampler=DistributedSampler(
+                val_dataset,
+                num_replicas=context.world_size,
+                rank=context.rank,
+                shuffle=False,
+            ),
+            **loader_options,
+        )
+    else:
+        train_sampler = None
+        train_loader = DataLoader(
+            train_dataset,
+            shuffle=True,
+            generator=shuffle_generator,
+            **loader_options,
+        )
+        val_loader = DataLoader(val_dataset, shuffle=False, **loader_options)
+
+    def start_epoch(epoch: int) -> None:
+        if train_sampler is not None:
+            train_sampler.set_epoch(epoch)
+        else:
+            shuffle_generator.manual_seed(seed + epoch)
+
+    # STEP 4: Choose the parallel strategy and load the model.
+    estimate = None
+
+    if (
+        context.distributed
+        and context.device.type == "cuda"
+        and method == "full"
+        and requested == "auto"
+    ):
+        estimate = distributed.estimate_full_finetune(
+            base_model,
+            bytes_per_value=2 if use_bf16 else 4,
+            sequence_length=required_length,
+            batch_size=train_cfg["batch_size"],
+            world_size=context.world_size,
+            # The smallest GPU decides, so all ranks pick the same strategy.
+            gpu_memory_bytes=distributed.smallest_across_ranks(
+                context, torch.cuda.get_device_properties(context.device).total_memory
+            ),
+        )
+
+    strategy = distributed.choose_strategy(
+        requested,
+        method=method,
+        context=context,
+        estimate=estimate,
     )
 
-    val_loader = DataLoader(
-        val_dataset,
-        batch_size=train_cfg["batch_size"],
-        shuffle=False,
-        collate_fn=collator,
-    )
+    print(f"\n  Parallel strategy: {strategy}")
 
-    # STEP 5: Load model.
+    if estimate is not None:
+        print(
+            f"  Full fine-tuning memory per GPU: about {estimate.replica_gib:.1f} GiB "
+            f"as a replica, {estimate.sharded_gib:.1f} GiB sharded "
+            f"(GPU has {estimate.gpu_gib:.1f} GiB)"
+        )
+        if not estimate.sharded_fits():
+            fixes = (
+                "use LoRA, a shorter max_length or batch_size 1"
+                if train_cfg["batch_size"] > 1
+                else "use LoRA or a shorter max_length"
+            )
+            print(
+                "  Warning: this may run out of GPU memory even when sharded. "
+                "Most of it is the loss over the vocabulary logits of one batch: "
+                f"{fixes}."
+            )
+
     print("\nSTEP 4: Loading base model")
 
-    model = AutoModelForCausalLM.from_pretrained(
-        base_model,
-        torch_dtype=torch.bfloat16 if use_bf16 else torch.float32,
-        device_map="auto",
-    )
+    load_options: dict = {
+        "torch_dtype": torch.bfloat16 if use_bf16 else torch.float32,
+    }
+
+    if strategy == "single":
+        load_options["device_map"] = "auto"
+    elif strategy == "ddp":
+        load_options["device_map"] = {"": str(context.device)}
+    # fsdp: load on the CPU; sharding moves each shard to its GPU.
+
+    model = AutoModelForCausalLM.from_pretrained(base_model, **load_options)
 
     print(f"  Parameters: {model.num_parameters() / 1e9:.2f}B")
 
@@ -671,7 +908,7 @@ def train(
         gradient_checkpointing_kwargs={"use_reentrant": False}
     )
 
-    # STEP 6: Apply training method.
+    # STEP 5: Apply training method.
     if method == "lora":
         print("\nSTEP 5: Applying LoRA adapters")
 
@@ -699,23 +936,18 @@ def train(
             f"({100 * trainable / model.num_parameters():.1f}%)"
         )
 
-    if method == "lora":
-        input_device = _get_input_device(model)
+    if strategy == "fsdp":
+        model = _shard_with_fsdp(model, context)
+
+    if strategy == "single":
+        input_device = _training_device(model, method)
+        print("  Device map:", getattr(model, "hf_device_map", None))
     else:
-        model_device = getattr(model, "device", None)
-
-        if model_device is None:
-            try:
-                model_device = next(model.parameters()).device
-            except StopIteration:
-                model_device = torch.device("cpu")
-
-        input_device = torch.device(model_device)
+        input_device = context.device
 
     print(f"  Input device: {input_device}")
-    print("  Device map:", getattr(model, "hf_device_map", None))
 
-    # STEP 7: Optimizer and scheduler.
+    # Optimizer and scheduler.
     trainable_parameters = [
         parameter for parameter in model.parameters() if parameter.requires_grad
     ]
@@ -723,12 +955,15 @@ def train(
     if not trainable_parameters:
         raise ValueError("No trainable model parameters were found.")
 
+    if strategy == "ddp":
+        distributed.broadcast_parameters(context, trainable_parameters)
+
     optimizer = torch.optim.AdamW(
         trainable_parameters,
         lr=train_cfg["learning_rate"],
     )
 
-    updates_per_epoch = math.ceil(len(train_loader) / accumulation_steps)
+    updates_per_epoch = math.ceil(len(train_loader) / local_accumulation)
 
     scheduler = get_scheduler(
         train_cfg.get("lr_scheduler", "constant"),
@@ -737,62 +972,210 @@ def train(
         num_training_steps=updates_per_epoch * train_cfg["epochs"],
     )
 
+    # Resume from the last training checkpoint of this exact run.
+    output_path = Path(output_dir)
+    output_path.mkdir(parents=True, exist_ok=True)
+    checkpoint_dir = checkpoint.checkpoint_directory(output_path)
+    # Checkpoint frequency may change between runs without blocking resume.
+    run_settings = {
+        **config,
+        "training": {
+            key: value
+            for key, value in train_cfg.items()
+            if not key.startswith("checkpoint_every_")
+        },
+    }
+    fingerprint = checkpoint.run_fingerprint(
+        train_file=train_file,
+        val_file=val_file,
+        config=run_settings,
+        # Hub revision the model name resolved to; None for a local folder.
+        model_revision=getattr(model.config, "_commit_hash", None),
+        method=method,
+        world_size=context.world_size,
+        strategy=strategy,
+    )
+    checkpointing = bool(checkpoint_every_updates or checkpoint_every_minutes)
+    progress = {"epoch": 0, "micro_batches_done": 0, "updates_done": 0}
+
+    if not resume:
+        checkpoint.clear(checkpoint_dir, context)
+    else:
+        restored = checkpoint.load(
+            checkpoint_dir,
+            model=model,
+            optimizer=optimizer,
+            scheduler=scheduler,
+            fingerprint=fingerprint,
+            context=context,
+        )
+        if restored is not None:
+            progress = restored
+            print(
+                f"  Resuming at epoch {progress['epoch'] + 1}, "
+                f"batch {progress['micro_batches_done']} "
+                f"({progress['updates_done']} updates done)"
+            )
+
+    def save_checkpoint() -> None:
+        checkpoint.save(
+            checkpoint_dir,
+            model=model,
+            optimizer=optimizer,
+            scheduler=scheduler,
+            progress=progress,
+            fingerprint=fingerprint,
+            context=context,
+        )
+
+    def out_of_memory(epoch: int, batch_index: int) -> RuntimeError:
+        """Stop cleanly and explain the fix.
+
+        Outside fsdp, with checkpointing on, the last update is saved first.
+        """
+        optimizer.zero_grad(set_to_none=True)
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        # The state is still that of the last update. fsdp skips this save:
+        # the other ranks may be blocked in a collective.
+        saved = ""
+        if checkpointing and strategy != "fsdp":
+            save_checkpoint()
+            saved = (
+                " Training state saved; rerunning the same command resumes from "
+                "it (changed settings start a new run)."
+            )
+        fixes = []
+        if train_cfg["batch_size"] > 1:
+            fixes.append(
+                "lower batch_size (raise gradient_accumulation_steps to keep the "
+                "same examples per update)"
+            )
+        fixes.append("set max_length")
+        if method == "full":
+            fixes.append("use LoRA")
+            if strategy == "ddp":
+                fixes.append("use parallel=fsdp to split the model across the GPUs")
+        choices = (
+            f"{', '.join(fixes[:-1])} or {fixes[-1]}" if len(fixes) > 1 else fixes[0]
+        )
+        return RuntimeError(
+            f"GPU out of memory at epoch {epoch + 1}, batch {batch_index + 1}."
+            f"{saved} To fit: {choices}."
+        )
+
     optimizer.zero_grad()
     model.train()
 
-    # STEP 8: Training loop.
-    output_path = Path(output_dir)
-    output_path.mkdir(parents=True, exist_ok=True)
-
-    # Preserve original global reporting schedule.
-    global_step = 0
+    # STEP 6: Training loop.
+    # Report every 50 batches across epochs; a resumed run continues the count.
+    global_step = progress["epoch"] * len(train_loader) + progress["micro_batches_done"]
+    reported_batches = 0
     total_loss = 0.0
     total_correct = 0
     total_tokens = 0
+    last_checkpoint_time = time.monotonic()
 
-    for epoch in range(train_cfg["epochs"]):
+    for epoch in range(progress["epoch"], train_cfg["epochs"]):
         print(
             f"Epoch {epoch + 1}/{train_cfg['epochs']}",
             flush=True,
         )
 
+        start_epoch(epoch)
+        skip = progress["micro_batches_done"] if epoch == progress["epoch"] else 0
+        progress.update(epoch=epoch, micro_batches_done=skip)
         accumulated_tokens = 0
 
         for batch_index, batch in enumerate(train_loader):
-            batch = _move_batch_to_device(batch, input_device)
+            if batch_index < skip:
+                continue
 
-            if method == "lora":
-                loss, batch_tokens, batch_correct = chunked_causal_lm_loss(
-                    model,
-                    batch,
-                    chunk_size=chunk_size,
-                    backward=True,
-                )
+            succeeded = True
+            loss = None
 
-            else:
-                loss, batch_tokens, batch_correct = standard_causal_lm_step(
-                    model,
-                    batch,
-                    backward=True,
-                )
+            try:
+                batch = _move_batch_to_device(batch, input_device)
+
+                if method == "lora":
+                    loss, batch_tokens, batch_correct = chunked_causal_lm_loss(
+                        model,
+                        batch,
+                        chunk_size=chunk_size,
+                        backward=True,
+                    )
+
+                else:
+                    loss, batch_tokens, batch_correct = standard_causal_lm_step(
+                        model,
+                        batch,
+                        backward=True,
+                    )
+            except torch.cuda.OutOfMemoryError as error:
+                if strategy == "fsdp":
+                    # fsdp exchanges weights inside forward and backward, so the
+                    # other ranks may be waiting on this one: stop now and let
+                    # torchrun end them.
+                    raise out_of_memory(epoch, batch_index) from error
+                succeeded = False
+                batch = loss = None
+
+            # ddp and single exchange nothing inside a step, so all ranks can
+            # agree here and stop together.
+            if strategy != "fsdp" and not distributed.all_ranks_succeeded(
+                context, succeeded
+            ):
+                raise out_of_memory(epoch, batch_index)
 
             accumulated_tokens += batch_tokens
 
-            # Token-weighted gradient accumulation.
-            if (batch_index + 1) % accumulation_steps == 0 or batch_index + 1 == len(
+            # Token-weighted gradient accumulation over every GPU's tokens.
+            if (batch_index + 1) % local_accumulation == 0 or batch_index + 1 == len(
                 train_loader
             ):
-                for parameter in model.parameters():
+                (update_tokens,) = distributed.sum_across_ranks(
+                    context, accumulated_tokens
+                )
+
+                if strategy == "ddp":
+                    distributed.sum_gradients(context, trainable_parameters)
+
+                # fsdp has already averaged gradients over the GPUs.
+                divisor = (
+                    update_tokens / context.world_size
+                    if strategy == "fsdp"
+                    else update_tokens
+                )
+
+                for parameter in trainable_parameters:
                     if parameter.grad is not None:
-                        parameter.grad.div_(accumulated_tokens)
+                        parameter.grad.div_(divisor)
 
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad()
 
                 accumulated_tokens = 0
+                progress.update(
+                    micro_batches_done=batch_index + 1,
+                    updates_done=progress["updates_done"] + 1,
+                )
 
-            # Training metrics.
+                due = bool(
+                    checkpoint_every_updates
+                    and progress["updates_done"] % checkpoint_every_updates == 0
+                ) or bool(
+                    checkpoint_every_minutes
+                    and time.monotonic() - last_checkpoint_time
+                    >= checkpoint_every_minutes * 60
+                )
+
+                if distributed.main_rank_decides(context, due):
+                    save_checkpoint()
+                    last_checkpoint_time = time.monotonic()
+
+            # Training metrics (this process's share of the data).
+            assert loss is not None
             total_loss += loss.item()
 
             if batch_tokens > 0:
@@ -800,10 +1183,10 @@ def train(
                 total_tokens += batch_tokens
 
             global_step += 1
+            reported_batches += 1
 
-            # Original behavior: every 50 global batches across epochs.
             if global_step % 50 == 0:
-                avg_loss = total_loss / 50
+                avg_loss = total_loss / reported_batches
 
                 accuracy = total_correct / total_tokens if total_tokens > 0 else 0.0
 
@@ -817,11 +1200,10 @@ def train(
                 total_loss = 0.0
                 total_correct = 0
                 total_tokens = 0
+                reported_batches = 0
 
             del loss
-
-            if method == "lora":
-                del batch
+            del batch
 
         # -------------------------------------------------------------
         # Validation
@@ -830,6 +1212,7 @@ def train(
         model.eval()
 
         val_loss = 0.0
+        val_batches = 0
         val_correct = 0
         val_tokens = 0
 
@@ -853,6 +1236,7 @@ def train(
                     )
 
                 val_loss += loss.item()
+                val_batches += 1
 
                 val_correct += batch_correct
                 val_tokens += batch_tokens
@@ -860,7 +1244,17 @@ def train(
                 del loss
                 del batch
 
-        avg_val_loss = val_loss / len(val_loader) if len(val_loader) > 0 else 0.0
+        totals = distributed.sum_across_ranks(
+            context, val_loss, val_batches, val_correct, val_tokens
+        )
+        val_loss, val_batches, val_correct, val_tokens = (
+            totals[0],
+            int(totals[1]),
+            int(totals[2]),
+            int(totals[3]),
+        )
+
+        avg_val_loss = val_loss / val_batches if val_batches > 0 else 0.0
 
         val_acc = val_correct / val_tokens if val_tokens > 0 else 0.0
 
@@ -873,12 +1267,13 @@ def train(
 
         model.train()
 
-    # STEP 9: Save model.
-    print("\nSTEP 7: Saving model")
+        if checkpointing and epoch + 1 < train_cfg["epochs"]:
+            progress.update(epoch=epoch + 1, micro_batches_done=0)
+            save_checkpoint()
+            last_checkpoint_time = time.monotonic()
 
-    if method == "lora":
-        print("  Merging LoRA adapters...")
-        model = model.merge_and_unload()
+    # STEP 7: Save model.
+    print("\nSTEP 7: Saving model")
 
     metadata = {
         "base_model": base_model,
@@ -901,14 +1296,47 @@ def train(
             else "standard_causal_lm"
         ),
         "loss_chunk_size": chunk_size if method == "lora" else None,
+        "parallel": {
+            "strategy": strategy,
+            "processes": context.world_size,
+            "examples_per_update": effective_batch,
+        },
     }
 
-    save_model(
-        model,
-        tokenizer,
-        output_dir,
-        metadata,
-    )
+    if strategy == "fsdp":
+        from torch.distributed.checkpoint.state_dict import (
+            StateDictOptions,
+            get_model_state_dict,
+        )
+
+        # Gather the shards into one full state dict on rank 0's CPU.
+        full_state = get_model_state_dict(
+            model,
+            options=StateDictOptions(full_state_dict=True, cpu_offload=True),
+        )
+        if context.is_main:
+            # Re-tie shared weights so they are stored once.
+            tied: dict[int, str] = {}
+            for name, parameter in model.named_parameters(remove_duplicate=False):
+                first = tied.setdefault(id(parameter), name)
+                if first != name and first in full_state and name in full_state:
+                    full_state[name] = full_state[first]
+
+            save_model(model, tokenizer, output_dir, metadata, state_dict=full_state)
+
+    elif context.is_main:
+        if method == "lora":
+            print("  Merging LoRA adapters...")
+            model = model.merge_and_unload()
+
+        save_model(
+            model,
+            tokenizer,
+            output_dir,
+            metadata,
+        )
+
+    checkpoint.clear(checkpoint_dir, context)
 
     return output_dir
 
@@ -944,6 +1372,18 @@ def main():
         default="full",
     )
 
+    parser.add_argument(
+        "--parallel",
+        choices=distributed.STRATEGIES,
+        help="auto (default, or the config's training.parallel), single, ddp or fsdp",
+    )
+
+    parser.add_argument(
+        "--no-resume",
+        action="store_true",
+        help="discard any training checkpoint and start from the beginning",
+    )
+
     parser.add_argument("--eval-only", action="store_true")
     parser.add_argument("--test-sentence", action="append")
 
@@ -964,6 +1404,8 @@ def main():
             config_path=args.config,
             output_dir=args.output_dir,
             method=args.method,
+            parallel=args.parallel,
+            resume=not args.no_resume,
         )
 
 
