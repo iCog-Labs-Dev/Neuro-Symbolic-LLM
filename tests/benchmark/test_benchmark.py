@@ -7,6 +7,7 @@ import json
 import math
 import subprocess
 import sys
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -1447,13 +1448,23 @@ def test_general_report_uses_methods_as_rows_and_one_evidence_table(tmp_path):
             "heldout_tasks": [],
             "final_mean_loss": 2.5,
             "deployed_evaluation": {
+                "representation": {
+                    "task_gradient_conflict": {"mean": 0.33},
+                    "residual_direction_redundancy": {
+                        "layers": {"layer_0": {"read": 0.1, "write": 0.14}}
+                    },
+                },
+                "ablation_fidelity": {
+                    "status": "measured",
+                    "mae": 0.77,
+                    "spearman": 0.42,
+                },
                 "a4": {
                     "symbolic": {
                         "a4_retrieval_macro_precision_at_8": 0.8,
                         "a4_retrieval_macro_recall_at_8": 0.7,
-                        "residual_direction_redundancy": 0.12,
                     }
-                }
+                },
             },
         }
     )
@@ -1475,7 +1486,10 @@ def test_general_report_uses_methods_as_rows_and_one_evidence_table(tmp_path):
         dict(zip(columns, values, strict=True))["Retrieval macro precision @8"]
         == "0.8 (n=1)"
     )
-    assert "inherited from frozen A3 residual" in content
+    assert "0.12 (n=1) — final A4 checkpoint, continuous A/B" in content
+    assert "0.33 (n=1)" in content
+    assert "0.77 (n=1) — continuous rank channels" in content
+    assert "0.42 (n=1) — continuous rank channels" in content
     assert "paired delta" not in content.lower()
     assert "| Run | Metric | Value |" not in content
     assert "## Per-dataset token accuracy" not in content
@@ -1487,7 +1501,7 @@ def test_general_report_uses_methods_as_rows_and_one_evidence_table(tmp_path):
     assert "| a1 | A1 | 0 | 4 | None | rocstories | 0.3 (n=1) |" in content
 
 
-def test_a4_probe_metrics_and_frozen_a3_redundancy(tmp_path):
+def test_a4_probe_metrics(tmp_path):
     run_dir = tmp_path / "a4"
     _write_json(
         run_dir / "evaluation" / "representation" / "result.json",
@@ -1503,21 +1517,506 @@ def test_a4_probe_metrics_and_frozen_a3_redundancy(tmp_path):
             ],
         },
     )
-    (run_dir / "params").mkdir(parents=True)
-    np.savez(
-        run_dir / "params" / "a3-frozen.npz",
-        **{
-            "layer_0/A": np.eye(2, dtype=np.float32),
-            "layer_0/B": np.eye(2, dtype=np.float32),
-        },
-    )
-
     values, reason, _ = _a4_symbolic_metrics(run_dir)
 
     assert values["token_accuracy"] == pytest.approx(0.62)
     assert values["domain_kl"] == pytest.approx(0.14)
-    assert values["residual_direction_redundancy"] == pytest.approx(0.0)
     assert reason is None
+
+
+def test_a4_task_gradient_conflict_uses_mean_batch_gradients():
+    from metrics.a4.internal import task_gradient_conflict
+    from metrics.representation import gradient_conflict
+
+    params = {"weight": jnp.zeros(2)}
+    samples = {
+        "first": [(3.0, 1.0), (-1.0, -1.0)],
+        "second": [(-2.0, 1.0)],
+        "third": [(1.0, -2.0)],
+        "zero": [(0.0, 0.0)],
+    }
+    batches = {
+        task: [(None, jnp.asarray(row)) for row in rows]
+        for task, rows in samples.items()
+    }
+    measured = task_gradient_conflict(
+        params, batches, lambda candidate, _, labels: candidate["weight"] @ labels
+    )
+    first, second, third = (
+        {"weight": jnp.asarray(grad)} for grad in ((1.0, 0.0), (-2.0, 1.0), (1.0, -2.0))
+    )
+    expected = {
+        "first:second": float(gradient_conflict(first, second)),
+        "first:third": float(gradient_conflict(first, third)),
+        "second:third": float(gradient_conflict(second, third)),
+    }
+    assert measured["pairs"] == pytest.approx(expected)
+    assert measured["evaluation_batches"] == {
+        task: len(rows) for task, rows in samples.items()
+    }
+    assert measured["mean"] == pytest.approx(np.mean(list(expected.values())))
+    assert measured["max"] == pytest.approx(max(expected.values()))
+    np.testing.assert_array_equal(params["weight"], np.zeros(2))
+
+
+@pytest.mark.parametrize("mode", ["aligned", "runtime", "sequential-aligned"])
+def test_a4_checkpoint_internal_metrics_and_extraction(tmp_path, monkeypatch, mode):
+    import httpx
+    import optax
+
+    import residual as residual_module
+    import stages.stage_A.a3 as a3
+    from experiments import run_stage_a4
+    from metrics.a4 import internal
+    from metrics.representation import gradient_conflict_summary
+    from residual.symbolic_head.jax_head import SymbolicHead
+    from runtime import data_loader
+    from stages.results import RunWriter
+    from stages.stage_A.a4 import checkpoint as a4_checkpoint
+    from stages.stage_A.a4 import data as a4_data
+    from stages.stage_A.a4.config import TRAINING_STATE_SOURCE, load_config
+    from stages.stage_A.a4.model import A4Model
+    from stages.stage_A.a4.training import init_params, residual_fingerprint
+    from symbolic_memory import bank, jax_bridge, service, storage
+
+    def forward(ids, *, modify_fn, intercept_layers):
+        hidden = jnp.stack((ids, jnp.ones_like(ids)), axis=-1).astype(jnp.float32)
+        return SimpleNamespace(logits=modify_fn(hidden, intercept_layers[0]))
+
+    def compute_loss(logits, labels, *, losses):
+        assert losses == ("CE",)
+        targets = labels[:, 1:]
+        valid = targets != -100
+        log_probs = jax.nn.log_softmax(logits[:, :-1], axis=-1)
+        selected = jnp.take_along_axis(
+            log_probs, jnp.where(valid, targets, 0)[..., None], axis=-1
+        )[..., 0]
+        return -jnp.sum(jnp.where(valid, selected, 0.0)) / jnp.sum(valid)
+
+    residual = {
+        "layer_0": {"A": jnp.eye(2), "B": jnp.asarray([[0.7, 0.0], [0.7, 0.0]])}
+    }
+    substrate = SimpleNamespace(
+        architecture=object(),
+        tokenizer=object(),
+        run_with_interception=forward,
+        compute_loss=compute_loss,
+        pairing_identity=lambda: {"revision": "fixed"},
+        verify_frozen=lambda: {"params_unchanged": True},
+    )
+    continuous = SimpleNamespace(
+        hidden_size=2,
+        layers=(0,),
+        seq_len=3,
+        scale=1,
+        sub=substrate,
+        clean_pass=lambda ids: (
+            {0: jnp.stack((ids, jnp.ones_like(ids)), axis=-1)},
+            jnp.stack((ids, jnp.ones_like(ids)), axis=-1),
+        ),
+        predict_latents=lambda params, clean: {0: clean[0] @ params["layer_0"]["A"]},
+        projection=lambda params, layer: params[f"layer_{layer}"]["B"],
+        adapter_params=lambda params: params,
+    )
+
+    template_ids = ("left", "right")
+
+    def query_top_k(queries, top_m):
+        vectors = np.broadcast_to(np.eye(2, dtype=np.float32), (len(queries), 2, 2))
+        return SimpleNamespace(
+            keys=vectors,
+            values=vectors,
+            scores=np.zeros((len(queries), 2), dtype=np.float32),
+            template_ids=[template_ids] * len(queries),
+        )
+
+    client = SimpleNamespace(
+        query_top_k=query_top_k,
+        info={
+            "record_count": 2,
+            "vector_dimension": 2,
+            "max_top_m": 8,
+            "max_queries": 8,
+        },
+    )
+    retrieve = jax_bridge.JaxRetriever(client, template_ids, top_m=8)
+    model = A4Model(continuous, SymbolicHead(2, 2, (0,), retrieve))
+    params = init_params(model, 0)
+    head = params["symbolic"]
+    head["layer_0"]["U_out"] = jnp.asarray([[0.2, -0.2], [0.3, 0.1]])
+    config = load_config(DEFAULT_CONFIGS["a4"])
+    config = replace(
+        config,
+        minimum_templates=1,
+        training=replace(config.training, batch_size=1, seq_len=3),
+    )
+    ids = np.array([[1, 0, 1]], dtype=np.int32)
+    mask = np.array([[True, True, False]])
+    if mode == "runtime":
+        data = data_loader.RuntimeData(
+            tasks=(
+                SimpleNamespace(name="first", train_blocks=ids, eval_set=(ids,)),
+                SimpleNamespace(
+                    name="second", train_blocks=np.ones_like(ids), eval_set=(ids,)
+                ),
+            ),
+            test_blocks={"shared_test": ids},
+            task_order=("first", "second"),
+            metadata={"validation_scope": "shared"},
+        )
+        provenance = data.metadata
+        domain, test_domain = "shared_validation", "shared_test"
+        labels = jnp.asarray(ids)
+    elif mode == "sequential-aligned":
+        task_names = ("first", "second", "third")
+        targets = np.zeros((1, 2), dtype=np.int32)
+        tasks = tuple(
+            a4_data.AlignmentTask(name, 1, blocks, mask, targets, ())
+            for name, blocks in zip(
+                task_names, (ids, np.ones_like(ids), 1 - ids), strict=True
+            )
+        )
+        data = a4_data.SequentialAlignmentData(
+            tasks,
+            ids,
+            mask,
+            ids,
+            mask,
+            {},
+            {name: (ids, mask) for name in a4_data.ROCSTORIES_EVAL_GROUPS},
+        )
+        provenance = data.provenance
+        domain, test_domain = "shared_validation", "shared_test"
+        labels = jnp.array([[1, 0, -100]])
+    else:
+        data = a4_data.A4Data(
+            ids, ids, ids, np.zeros((1, 2)), {}, validation_mask=mask, test_mask=mask
+        )
+        provenance = data.provenance
+        domain = test_domain = "a4"
+        labels = jnp.array([[1, 0, -100]])
+    tokens = int(jnp.sum(labels[:, 1:] != -100))
+    metadata = {
+        "layers": [0],
+        "source_sha256": {"benchmark/benchmark.py": "historical-hash"},
+        "bank_snapshot": "bank",
+        "retrieval_backend": "tcp",
+        "residual_config_sha256": sha256_file(config.residual_config),
+        "training_arguments": {
+            "precision": "highest",
+            "max_grad_norm": 1.0,
+            "data_mode": mode,
+            "mork_url": "mock",
+            "retrieval_host": "mock",
+            "retrieval_port": 0,
+            "patterns": "patterns.jsonl",
+            "embeddings": "embeddings.jsonl",
+            "runtime_config": str(DEFAULT_RUNTIME_CONFIG),
+            "epochs": None,
+        },
+    }
+    result = {
+        "stage": "A4",
+        "mode": {
+            "runtime": "runtime_sequential",
+            "aligned": "standalone_aligned",
+            "sequential-aligned": "sequential_aligned",
+        }[mode],
+        "updates": 0,
+        "frozen_residual_sha256": residual_fingerprint(model, residual),
+    }
+    if mode == "runtime":
+        result["after_task"] = [{domain: {"loss": 0.4, "tokens": tokens}}]
+        result["training_state_source"] = TRAINING_STATE_SOURCE
+        metadata["training_state_source"] = TRAINING_STATE_SOURCE
+        metadata["a3_pairing"] = result["a3_pairing"] = {
+            "frozen": substrate.pairing_identity(),
+            "runtime_data_sha256": data_loader.runtime_pairing_fingerprint(
+                data, runtime_config_sha256=sha256_file(DEFAULT_RUNTIME_CONFIG)
+            ),
+        }
+    elif mode == "sequential-aligned":
+        result["after_task"] = [
+            {
+                name: {"loss": 0.4, "tokens": tokens}
+                for name in (domain, *a4_data.ROCSTORIES_EVAL_GROUPS)
+            }
+        ]
+    else:
+        result["validation"] = {"loss": 0.4, "tokens": tokens}
+    with RunWriter(tmp_path, "a4") as writer:
+        writer.write_config(config.to_dict())
+        writer.write_json("data.json", provenance)
+        writer.write_json("meta.json", metadata)
+        writer.write_json("results.json", result)
+        writer.write_json("status.json", {"stage": "A4", "status": "completed"})
+        frozen_path = writer.save_params("a3-frozen", residual)
+        checkpoint = writer.save_checkpoint(
+            "a4-final",
+            a4_checkpoint.pack_head_params(params),
+            frozen_residual_sha256=result["frozen_residual_sha256"],
+            bank_snapshot_sha256="bank",
+            updates=0,
+        )
+        run_dir = writer.dir
+    checkpoint_sha256 = sha256_file(checkpoint)
+    frozen_sha256 = sha256_file(frozen_path)
+
+    def no_optimizer(*_args, **_kwargs):
+        pytest.fail("Read-only A4 evaluation must skip optimizer setup")
+
+    def check_gradient_parameters(gradients):
+        for by_layer in gradients.values():
+            assert set(by_layer) == set(head)
+            assert all(
+                set(layer) == {"W_sym", "b_sym", "U_out"} for layer in by_layer.values()
+            )
+        return gradient_conflict_summary(gradients)
+
+    monkeypatch.setattr(optax, "chain", no_optimizer)
+    monkeypatch.setattr(
+        internal, "gradient_conflict_summary", check_gradient_parameters
+    )
+    monkeypatch.setattr(run_stage_a4, "_resolve_substrate", lambda *a, **kw: substrate)
+    monkeypatch.setattr(
+        residual_module, "ResidualAdapter", lambda *a: SimpleNamespace(scale=1)
+    )
+    monkeypatch.setattr(a3, "A3Model", lambda *a, **kw: continuous)
+    monkeypatch.setattr(
+        a4_checkpoint,
+        "restore_a3_weights",
+        lambda _, weights: jax.tree.map(jnp.asarray, weights),
+    )
+    monkeypatch.setattr(a4_data, "load_data", lambda *a: data)
+    monkeypatch.setattr(data_loader, "load_runtime_data", lambda *a, **kw: data)
+    monkeypatch.setattr(
+        bank,
+        "load_bank",
+        lambda *a: SimpleNamespace(
+            input_snapshot_sha256="bank",
+            records=[SimpleNamespace(template_id=name) for name in template_ids],
+            vector_dim=2,
+        ),
+    )
+    monkeypatch.setattr(
+        storage,
+        "MorkTemplateStore",
+        lambda *a: nullcontext(SimpleNamespace(check_bank=lambda _: {"matches": True})),
+    )
+    monkeypatch.setattr(service, "RetrievalClient", lambda *a: nullcontext(client))
+    destination = tmp_path / "evaluation_artifacts"
+    run = {
+        "method": "a4",
+        "run_dir": str(run_dir),
+        "evaluation_output_dir": str(destination),
+    }
+    record = {
+        "method": "a4",
+        "deployed_evaluation": _load_deployed_metrics(run, result),
+    }
+    artifact = runner._read_json(destination / "internal/result.json")
+    assert artifact["checkpoint_sha256"] == checkpoint_sha256 == sha256_file(checkpoint)
+    assert sha256_file(frozen_path) == frozen_sha256
+    assert artifact["changed_training_sources"] == ["benchmark/benchmark.py"]
+    assert metric_values_for_record(record, "residual_direction_redundancy", 2) == [
+        pytest.approx(0.5)
+    ]
+    audit = artifact["ablation_fidelity"]
+    assert audit["status"] == "measured", audit
+    assert audit["measured_components"] == 2
+    assert audit["domains"][test_domain]["tokens"] == tokens
+    clean, base_logits = continuous.clean_pass(ids)
+    logits = model.forward_at_latents(
+        residual, head, ids, continuous.predict_latents(residual, clean)
+    ).logits
+    assert audit["domains"][test_domain]["full_loss"] == pytest.approx(
+        float(compute_loss(logits, labels, losses=("CE",)))
+    )
+    assert metric_values_for_record(record, "ablation_mae", 2) == [
+        pytest.approx(audit["mae"])
+    ]
+    if audit["spearman"] is None:
+        assert "nonconstant" in measurement_reason(record, "ablation_spearman")
+    else:
+        assert metric_values_for_record(record, "ablation_spearman", 2) == [
+            pytest.approx(audit["spearman"])
+        ]
+    assert audit["symbolic_head"]["status"] == "not_applicable"
+    if mode != "aligned":
+        conflict = artifact["task_gradient_conflict"]
+        assert conflict["status"] == "measured", conflict
+        expected_pairs = {"first:second"}
+        if mode == "sequential-aligned":
+            expected_pairs.update(("first:third", "second:third"))
+        assert set(conflict["pairs"]) == expected_pairs
+        assert metric_values_for_record(record, "task_gradient_conflict", 2) == [
+            conflict["mean"]
+        ]
+    else:
+        assert "one training task" in measurement_reason(
+            record, "task_gradient_conflict"
+        )
+    improvement = artifact["validation_improvement"]
+    assert improvement["status"] == "measured", improvement
+    assert improvement["loss_improvement"] == pytest.approx(
+        float(compute_loss(base_logits, labels, losses=("CE",)))
+        - audit["domains"][test_domain]["full_loss"]
+    )
+
+    def unavailable(*args):
+        raise httpx.ConnectError("bank service unavailable")
+
+    monkeypatch.setattr(storage, "MorkTemplateStore", unavailable)
+    offline = _load_deployed_metrics(run, result)
+    assert (
+        offline["representation"]["residual_direction_redundancy"]["status"]
+        == "measured"
+    )
+    assert offline["ablation_fidelity"]["status"] == "unavailable"
+    assert "bank service unavailable" in offline["ablation_fidelity"]["reason"]
+
+    # The companion file by itself cannot establish what the final head used.
+    np.savez(
+        run_dir / "params/a3-frozen.npz",
+        **{"layer_0/A": np.eye(2), "layer_0/B": np.eye(2)},
+    )
+    rejected = _load_deployed_metrics(run, result)["representation"][
+        "residual_direction_redundancy"
+    ]
+    assert rejected["status"] == "unavailable"
+    assert "does not match the final A4 checkpoint" in rejected["reason"]
+
+
+def test_a4_compressibility_groups_only_matched_ranks(tmp_path, monkeypatch):
+    config = tmp_path / "config.yaml"
+    config.write_text("{}")
+    runs = []
+    for arm, rank, improvement in (
+        ("full", 4, 0.2),
+        ("full", 16, 0.4),
+        ("full", 32, 1.0),
+        ("key_only", 4, 0.2),
+        ("key_only", 16, -0.1),
+        ("ce_only", 8, 1.0),
+    ):
+        name = f"{arm}-{rank}"
+        result = tmp_path / f"{name}.json"
+        _write_json(
+            result,
+            {
+                "mode": "standalone_aligned",
+                "improvement": improvement,
+                "split": "different-splits" if rank == 32 else "same-splits",
+            },
+        )
+        runs.append(
+            {
+                "run_id": name,
+                "method": "a4",
+                "seed": 0,
+                "rank": rank,
+                "a4_arm": arm,
+                "results": str(result),
+                "config": str(config),
+            }
+        )
+    _write_json(tmp_path / "manifest.json", {"runs": runs})
+    monkeypatch.setattr(
+        runner,
+        "_load_deployed_metrics",
+        lambda _, result: {
+            "validation_improvement": {
+                "status": "measured",
+                "matched_condition_sha256": result["split"],
+                "loss_improvement": result["improvement"],
+                "domain_loss_improvement": {"a4": result["improvement"]},
+            }
+        },
+    )
+    records = {rec["run_id"]: rec for rec in evaluate_manifest(tmp_path)["records"]}
+    assert records["full-4"]["residual_compressibility"] == {"4": 0.5, "16": 1.0}
+    assert records["full-4"]["residual_compressibility_by_domain"]["a4"]["curve"] == {
+        "4": 0.5,
+        "16": 1.0,
+    }
+    assert records["key_only-4"]["compressibility_status"] == "unreliable_reference"
+    assert records["ce_only-8"]["compressibility_status"] == "insufficient_ranks"
+    assert records["full-32"]["compressibility_status"] == "insufficient_ranks"
+
+
+def test_a4_compressibility_matches_rank_sweeps_by_effective_a3_k(
+    tmp_path, monkeypatch
+):
+    from metrics.a4.internal import _validation_improvements
+    from stages.stage_A.a4.config import load_config, load_residual_config
+    from stages.stage_A.a4.data import A4Data
+
+    config = load_config(DEFAULT_CONFIGS["a4"])
+    inherited = load_residual_config(config.residual_config)
+    blocks = np.zeros((1, config.training.seq_len), dtype=np.int32)
+    data = A4Data(blocks, blocks, None, np.empty((0, 2)), {})
+    runs = []
+    for rank, a3_k, adapted_loss in ((4, 1, 0.75), (8, 1, 0.5), (16, 2, 0.25)):
+        directory = tmp_path / str(rank)
+        directory.mkdir()
+        residual_path = directory / "config.yaml"
+        effective = replace(
+            inherited,
+            adapter=replace(inherited.adapter, rank=rank),
+            objective=replace(inherited.objective, infer_steps=a3_k),
+        ).to_dict()
+        effective["a3_hybrid"] = effective.pop("objective")
+        residual_path.write_text(yaml.safe_dump(effective))
+        result_path = directory / "results.json"
+        _write_json(
+            result_path,
+            {
+                "mode": "standalone_aligned",
+                "validation": {"loss": adapted_loss, "tokens": blocks.shape[1] - 1},
+            },
+        )
+        runs.append(
+            {
+                "run_id": directory.name,
+                "method": "a4",
+                "seed": config.training.seed,
+                "rank": rank,
+                "config": str(residual_path),
+                "results": str(result_path),
+            }
+        )
+    _write_json(tmp_path / "manifest.json", {"runs": runs})
+
+    def deployed_metrics(run, result):
+        residual_path = Path(run["config"])
+        replay = SimpleNamespace(
+            config=replace(config, residual_config=residual_path),
+            result=result,
+            data=data,
+            arguments=SimpleNamespace(precision="highest", max_grad_norm=1.0),
+            metadata={
+                "layers": [0],
+                "source_sha256": {},
+                "bank_snapshot": "bank",
+                "retrieval_backend": "tcp",
+                "a3_pairing": {
+                    "frozen": {"revision": "fixed"},
+                    "residual_config_sha256": sha256_file(residual_path),
+                    "runtime_data_sha256": "same-splits",
+                },
+            },
+        )
+        improvement = _validation_improvements(
+            replay, lambda _ids, _labels: (1.0, result["validation"]["loss"])
+        )
+        return {"validation_improvement": improvement}
+
+    monkeypatch.setattr(runner, "_load_deployed_metrics", deployed_metrics)
+    rank4, rank8, rank16 = evaluate_manifest(tmp_path)["records"]
+    assert rank4["a4_rank_condition_sha256"] == rank8["a4_rank_condition_sha256"]
+    assert rank4["a4_rank_condition_sha256"] != rank16["a4_rank_condition_sha256"]
+    assert rank4["residual_compressibility"] == {"4": 0.5, "8": 1.0}
+    assert rank16["compressibility_status"] == "insufficient_ranks"
 
 
 def test_effect_magnitudes_are_not_prediction_fidelity():

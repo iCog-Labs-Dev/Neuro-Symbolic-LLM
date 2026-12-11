@@ -621,7 +621,6 @@ def _a4_symbolic_metrics(
         }
     )
     retrieval, representation, latency = [], [], []
-    frozen_redundancy_reason = None
     for path in result_files:
         try:
             payload = _read_json(path)
@@ -716,40 +715,6 @@ def _a4_symbolic_metrics(
             values.setdefault("a4_capacity_sensitivity_delta_recall_at_8", []).append(
                 max(finite_recalls) - min(finite_recalls)
             )
-    frozen_path = run_dir / "params" / "a3-frozen.npz"
-    if frozen_path.is_file():
-        try:
-            from metrics.representation import residual_redundancy
-            from stages.results import load_params
-
-            frozen_params = _filter_adapter_params(load_params(frozen_path))
-            redundancy = []
-            for block in frozen_params.values():
-                if "A" in block and "B" in block:
-                    redundancy.append(
-                        {
-                            direction: float(value)
-                            for direction, value in residual_redundancy(
-                                np.asarray(block["A"]), np.asarray(block["B"])
-                            ).items()
-                        }
-                    )
-            if redundancy:
-                values.setdefault("residual_direction_redundancy", []).append(
-                    float(
-                        np.mean(
-                            [
-                                (item["read"] + item["write"]) / 2.0
-                                for item in redundancy
-                            ]
-                        )
-                    )
-                )
-        except (OSError, KeyError, ValueError, TypeError) as exc:
-            frozen_redundancy_reason = (
-                "Could not measure inherited frozen-A3 residual redundancy: "
-                f"{type(exc).__name__}: {exc}"
-            )
     for payload in latency:
         for report in payload.get("reports", []):
             for metric, field in (
@@ -772,11 +737,10 @@ def _a4_symbolic_metrics(
             (
                 "No completed metrics/a4 retrieval, representation, or latency "
                 "result.json artifact was found."
-                + (f" {frozen_redundancy_reason}" if frozen_redundancy_reason else "")
             ),
             details,
         )
-    return extracted, frozen_redundancy_reason, details
+    return extracted, None, details
 
 
 @dataclass(frozen=True)
@@ -999,6 +963,19 @@ def _load_deployed_metrics(
                 else "Latency result.json (a4-latency-v1) was not recorded for this run."
             )
         )
+        internal: dict[str, Any] = {}
+        if run_dir is not None and run.get("evaluation_output_dir"):
+            from metrics.a4.internal import evaluate_checkpoint
+
+            internal = evaluate_checkpoint(run_dir, result, measure_ablation_prediction)
+            _write_json(
+                Path(run["evaluation_output_dir"]) / "internal" / "result.json",
+                internal,
+            )
+        missing_internal = {
+            "status": "unavailable",
+            "reason": "No final-checkpoint A4 internal metrics were recorded.",
+        }
         return {
             "status": "measured",
             "domains": {
@@ -1007,12 +984,19 @@ def _load_deployed_metrics(
                 if metrics
             },
             "representation": {
-                "reason": (
-                    "A4 symbolic diagnostics require separate metrics/a4 "
-                    "evaluation artifacts."
+                metric: internal.get(metric, missing_internal)
+                for metric in (
+                    "task_gradient_conflict",
+                    "residual_direction_redundancy",
                 )
             },
+            "ablation_fidelity": internal.get("ablation_fidelity", missing_internal),
+            "validation_improvement": internal.get(
+                "validation_improvement", missing_internal
+            ),
             "a4": {
+                "internal_checkpoint_sha256": internal.get("checkpoint_sha256"),
+                "changed_training_sources": internal.get("changed_training_sources"),
                 "validation": validation,
                 "test": test,
                 "training_step_mean_ms": result.get("training_step_mean_ms"),
@@ -2876,6 +2860,7 @@ def _result_record(raw: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
             "a4_mode": mode,
             "a4_data_mode": data_mode,
             "a4_arm": run.get("a4_arm") or ("ce_only" if runtime else "full"),
+            "runtime_source": run.get("runtime_source"),
             "validation_scope": raw.get("validation_scope"),
             "task_order": raw.get("task_order", []),
             "heldout_tasks": run.get("heldout_tasks", []),
@@ -2986,6 +2971,25 @@ def _result_record(raw: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _rank_sweep_key(record: dict[str, Any]) -> tuple[Any, ...]:
+    key = (
+        record["method"],
+        record["seed"],
+        record.get("k"),
+        record.get("protocol"),
+        tuple(record.get("task_order", ())),
+        tuple(record.get("heldout_tasks", ())),
+    )
+    if record["method"] == "a4":
+        return (
+            *key,
+            record.get("a4_data_mode"),
+            record.get("a4_arm"),
+            record.get("a4_rank_condition_sha256"),
+        )
+    return (*key, record.get("runtime_data_sha256"))
+
+
 def evaluate_manifest(output_dir: Path) -> dict[str, Any]:
     manifest = _read_json(output_dir / "manifest.json")
     records = []
@@ -3050,6 +3054,15 @@ def evaluate_manifest(output_dir: Path) -> dict[str, Any]:
             }
             deployed = _load_deployed_metrics(evaluation_run, raw_result)
             record["deployed_evaluation"] = deployed
+            improvement = deployed.get("validation_improvement", {})
+            if record["method"] == "a4" and improvement.get("status") == "measured":
+                record["a4_rank_condition_sha256"] = improvement[
+                    "matched_condition_sha256"
+                ]
+                record["loss_improvement"] = improvement["loss_improvement"]
+                record["domain_loss_improvement"] = improvement[
+                    "domain_loss_improvement"
+                ]
             evaluation_dir = Path(evaluation_run["evaluation_output_dir"])
             if evaluation_dir.is_dir():
                 record["evaluation_artifacts"] = {
@@ -3068,17 +3081,9 @@ def evaluate_manifest(output_dir: Path) -> dict[str, Any]:
     for record in records:
         if record.get("status") == "invalid":
             continue
-        if not record.get("runtime_data_sha256"):
+        group_key = _rank_sweep_key(record)
+        if not group_key[-1]:
             continue
-        group_key = (
-            record["method"],
-            record["seed"],
-            record.get("k"),
-            record.get("protocol"),
-            tuple(record.get("task_order", ())),
-            tuple(record.get("heldout_tasks", ())),
-            record.get("runtime_data_sha256"),
-        )
         loss = record.get("loss_improvement")
         if loss is not None:
             by_group.setdefault(group_key, {})[record["rank"]] = loss
@@ -3089,15 +3094,7 @@ def evaluate_manifest(output_dir: Path) -> dict[str, Any]:
     for record in records:
         if record.get("status") == "invalid":
             continue
-        group_key = (
-            record["method"],
-            record["seed"],
-            record.get("k"),
-            record.get("protocol"),
-            tuple(record.get("task_order", ())),
-            tuple(record.get("heldout_tasks", ())),
-            record.get("runtime_data_sha256"),
-        )
+        group_key = _rank_sweep_key(record)
         detail = _compressibility_detail(by_group.get(group_key, {}))
         record["compressibility_status"] = detail["status"]
         record["compressibility_detail"] = {
@@ -3196,13 +3193,15 @@ def _report_metric_value(record: dict[str, Any], metric: str, rank: int) -> list
     elif record.get("method") == "a4" and metric in {
         "domain_kl",
         "token_accuracy",
-        "residual_direction_redundancy",
     }:
         value = deployed.get("a4", {}).get("symbolic", {}).get(metric)
     elif metric == "residual_compressibility":
         value = (record.get(metric) or {}).get(str(rank))
     elif metric == "residual_direction_redundancy":
         value = representation.get(metric)
+        if record.get("method") == "a4":
+            directions = _numeric_values((value or {}).get("layers"))
+            value = _mean_finite(directions)
     elif metric in AUDIT_METRICS:
         audit = deployed.get("ablation_fidelity", {})
         field = "mae" if metric == "ablation_mae" else "spearman"
@@ -3237,6 +3236,14 @@ def measurement_reason(record: dict[str, Any], metric: str) -> str:
             or "No paired predictor/ablation measurements saved; rerun checkpoint eval."
         )
     if metric == "residual_compressibility":
+        if record.get("method") == "a4":
+            reason = (
+                record.get("deployed_evaluation", {})
+                .get("validation_improvement", {})
+                .get("reason")
+            )
+            if reason:
+                return str(reason)
         return (
             "Requires a matched rank sweep with positive reference improvement: "
             + str(record.get("compressibility_status", "unavailable"))

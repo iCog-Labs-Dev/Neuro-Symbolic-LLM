@@ -129,7 +129,9 @@ def _comparison_table(
             ]
             cell = _cell(values)
             if key == "residual_direction_redundancy" and values:
-                cell += " — inherited from frozen A3 residual"
+                cell += " — final A4 checkpoint, continuous A/B"
+            if key in {"ablation_mae", "ablation_spearman"} and values:
+                cell += " — continuous rank channels"
             cells.append(cell)
         lines.append(f"| {label} | {' | '.join(cells)} |")
     lines.append("")
@@ -167,9 +169,14 @@ def _compressibility_tables(records: list[dict[str, Any]]) -> list[str]:
         )
         method = str(record["method"]).upper()
         label = f"{method}, K={record.get('k')}" if method == "A3" else method
+        if method == "A4" and record.get("a4_data_mode"):
+            label = f"A4 {record['a4_data_mode']} {record['a4_arm']}"
         sweeps = groups.setdefault(condition, {}).setdefault(label, {})
         # Every rank record repeats the curve for its sweep. Do not count it again.
-        sweep = (record.get("seed"), record.get("runtime_data_sha256"))
+        sweep = (
+            record.get("seed"),
+            record.get("a4_rank_condition_sha256") or record.get("runtime_data_sha256"),
+        )
         sweeps[sweep] = curve
     if not groups:
         return lines + [
@@ -312,6 +319,13 @@ def _combined_evidence_table(records: list[dict[str, Any]]) -> list[str]:
         if record.get("method") == "a4":
             for label, reason in _a4_missing_detail_metrics(record):
                 missing.append(f"{label}: {reason}")
+            symbolic_ablation = (
+                record.get("deployed_evaluation", {})
+                .get("ablation_fidelity", {})
+                .get("symbolic_head", {})
+            )
+            if symbolic_ablation.get("reason"):
+                missing.append(f"Symbolic-head ablation: {symbolic_ablation['reason']}")
         reason_cell = _safe_text("; ".join(missing) if missing else "None")
         domains = record.get("deployed_evaluation", {}).get("domains", {})
         rows = list(domains.items()) if domains else [("N/A", {})]

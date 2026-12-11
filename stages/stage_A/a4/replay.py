@@ -6,10 +6,14 @@ import argparse
 import hashlib
 import json
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from runtime.data_loader import RuntimeData
+    from stages.stage_A.a4.data import A4Data, SequentialAlignmentData
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -64,7 +68,9 @@ def training_arguments(
         "train_sources",
         "validation_sources",
         "test_sources",
+        "task_eval_sources",
         "alignment_labels",
+        "runtime_config",
         "patterns",
         "embeddings",
         "native_library",
@@ -113,6 +119,49 @@ class A4Replay:
     checkpoint_sha256: str
 
 
+def checkpoint_weights(run: Path, result: dict[str, Any]):
+    """Read the final head and its frozen A/B companion without optimizer state."""
+    import numpy as np
+
+    from stages.results import load_params
+
+    checkpoint = run / "checkpoints/a4-final.npz"
+    with np.load(checkpoint, allow_pickle=False) as archive:
+        checkpoint_meta = json.loads(str(archive["__metadata__"]))
+    weights = load_params(checkpoint)
+    if not weights or not all(
+        name.startswith(("symbolic.", "value.")) for name in weights
+    ):
+        raise ValueError("Expected A4 head weights in the final checkpoint")
+    residual = load_params(run / "params/a3-frozen.npz")
+    fingerprint = hashlib.sha256()
+    for layer, matrices in sorted(residual.items()):
+        if not layer.startswith("layer_") or set(matrices) != {"A", "B"}:
+            raise ValueError("Expected continuous residual A/B matrices")
+        a, b = matrices["A"], matrices["B"]
+        if (
+            a.ndim != 2
+            or a.shape != b.T.shape
+            or not a.size
+            or any(
+                not np.issubdtype(value.dtype, np.floating)
+                or not np.isfinite(value).all()
+                for value in matrices.values()
+            )
+        ):
+            raise ValueError("Invalid continuous residual A/B matrices")
+        # Same byte layout as training.residual_fingerprint.
+        for name, value in sorted(matrices.items()):
+            fingerprint.update(f"{layer}/{name}".encode())
+            fingerprint.update(value.tobytes())
+    if not residual or any(
+        record.get("frozen_residual_sha256") != fingerprint.hexdigest()
+        for record in (checkpoint_meta, result)
+    ):
+        raise ValueError("Frozen residual does not match the final A4 checkpoint")
+    return weights, residual, checkpoint_meta
+
+
 @contextmanager
 def checkpoint_replay(
     run: Path,
@@ -120,6 +169,7 @@ def checkpoint_replay(
     native_library: Path | None = None,
     allow_source_change: bool = False,
     substrate: Any = None,
+    internal_metrics: bool = False,
 ) -> Iterator[A4Replay]:
     status, result = read_json(run / "status.json"), read_json(run / "results.json")
     if (
@@ -136,18 +186,13 @@ def checkpoint_replay(
             + ", ".join(changed)
             + "; use --allow-source-change only for an explicitly recorded runtime comparison"
         )
-    if meta["retrieval_backend"] != "native":
+    native = meta["retrieval_backend"] == "native"
+    if not internal_metrics and not native:
         raise ValueError("Latency measurement requires a native-backend A4 run")
     original = training_arguments(meta, native_library=native_library)
-    if getattr(original, "data_mode", "aligned") != "aligned":
+    mode = getattr(original, "data_mode", "aligned")
+    if not internal_metrics and mode != "aligned":
         raise ValueError("A4 diagnostics require an aligned run with source provenance")
-    library = (
-        native_library.resolve(strict=True)
-        if native_library
-        else original.native_library
-    )
-    if native_library is None and digest(library) != meta["native_library_sha256"]:
-        raise ValueError("Native library changed; supply an explicit replacement")
 
     import jax
     import jax.numpy as jnp
@@ -157,8 +202,7 @@ def checkpoint_replay(
 
     from experiments.run_stage_a4 import _resolve_substrate
     from residual import ResidualAdapter
-    from residual.symbolic_head.jax_head import SymbolicHead
-    from stages.results import load_params
+    from residual.symbolic_head.jax_head import Retriever, SymbolicHead
     from stages.stage_A.a3 import A3Model
     from stages.stage_A.a4.checkpoint import restore_a3_weights, unpack_head_params
     from stages.stage_A.a4.config import load_config, load_residual_config
@@ -166,12 +210,11 @@ def checkpoint_replay(
     from stages.stage_A.a4.model import A4Model
     from stages.stage_A.a4.training import init_params, residual_fingerprint
     from symbolic_memory.bank import load_bank
-    from symbolic_memory.native_bridge import NativeJaxRetriever
 
-    if not any(device.platform == "gpu" for device in jax.devices()):
+    if native and not any(device.platform == "gpu" for device in jax.devices()):
         raise RuntimeError("A real JAX GPU is required")
     config = load_config(run / "config.yaml", recorded=True)
-    if not config.training.jit:
+    if not internal_metrics and not config.training.jit:
         raise ValueError("Latency measurement requires the compiled A4 path")
     jax.config.update("jax_default_matmul_precision", original.precision)
     torch.set_num_threads(2)
@@ -207,22 +250,97 @@ def checkpoint_replay(
         activation=inherited.adapter.activation,
         config=inherited.objective,
     )
-    frozen = restore_a3_weights(continuous, load_params(run / "params/a3-frozen.npz"))
-    data = load_data(original, substrate.tokenizer, bank, config.training)
-    if _data_identity(data.provenance) != _data_identity(read_json(run / "data.json")):
+    weights, residual, checkpoint_meta = checkpoint_weights(run, result)
+    frozen = restore_a3_weights(continuous, residual)
+    data: RuntimeData | A4Data | SequentialAlignmentData
+    if mode == "runtime":
+        from runtime.data_loader import load_runtime_data, runtime_pairing_fingerprint
+
+        if not pair:
+            raise ValueError(
+                "Runtime checkpoint replay requires recorded token split fingerprints from its A3 pairing"
+            )
+        runtime_path = original.runtime_config
+        snapshot = run / "provenance/materialized_runtime.yaml"
+        if snapshot.is_file():
+            runtime_path = snapshot
+        training = config.training
+        runtime_data = load_runtime_data(
+            runtime_path,
+            substrate.tokenizer,
+            sequence_length=training.seq_len,
+            batch_size=training.batch_size,
+            eval_batches=training.eval_batches,
+            default_epochs=training.epochs,
+            epochs_override=original.epochs,
+            training_mode="sequential",
+        )
+        provenance = runtime_data.metadata
+        if (
+            runtime_pairing_fingerprint(
+                runtime_data, runtime_config_sha256=digest(runtime_path)
+            )
+            != pair["runtime_data_sha256"]
+        ):
+            raise ValueError("Replay runtime splits differ from the paired A3 run")
+        data = runtime_data
+    else:
+        aligned_data = load_data(original, substrate.tokenizer, bank, config.training)
+        provenance = aligned_data.provenance
+        data = aligned_data
+    if _data_identity(provenance) != _data_identity(read_json(run / "data.json")):
         raise ValueError("Replay data differs from the completed training run")
     checkpoint = run / "checkpoints/a4-final.npz"
     checkpoint_hash = digest(checkpoint)
     backend = meta.get("retrieval", {})
-    with NativeJaxRetriever.from_mork(
-        bank,
-        server_url=original.mork_url,
-        library_path=library,
-        top_m=config.top_m,
-        max_queries=max(1024, config.training.batch_size * config.training.seq_len),
-        output_layout=backend.get("output_layout", "packed"),
-        return_mode=backend.get("return_mode", "sync"),
-    ) as retriever:
+    retriever: Retriever
+    with ExitStack() as stack:
+        if native:
+            from symbolic_memory.native_bridge import NativeJaxRetriever
+
+            library = (
+                native_library.resolve(strict=True)
+                if native_library
+                else original.native_library
+            )
+            if (
+                native_library is None
+                and digest(library) != meta["native_library_sha256"]
+            ):
+                raise ValueError(
+                    "Native library changed; supply an explicit replacement"
+                )
+            retriever = stack.enter_context(
+                NativeJaxRetriever.from_mork(
+                    bank,
+                    server_url=original.mork_url,
+                    library_path=library,
+                    top_m=config.top_m,
+                    max_queries=max(
+                        1024, config.training.batch_size * config.training.seq_len
+                    ),
+                    output_layout=backend.get("output_layout", "packed"),
+                    return_mode=backend.get("return_mode", "sync"),
+                )
+            )
+        else:
+            from symbolic_memory.jax_bridge import JaxRetriever
+            from symbolic_memory.service import RetrievalClient
+            from symbolic_memory.storage import MorkTemplateStore
+
+            with MorkTemplateStore(original.mork_url) as store:
+                if not store.check_bank(bank)["matches"]:
+                    raise ValueError("MORK readback does not match the bank")
+            client = stack.enter_context(
+                RetrievalClient(
+                    original.retrieval_host,
+                    original.retrieval_port,
+                    bank.input_snapshot_sha256,
+                )
+            )
+            retriever = JaxRetriever(
+                client, [row.template_id for row in bank.records], top_m=config.top_m
+            )
         try:
             model = A4Model(
                 continuous,
@@ -233,7 +351,7 @@ def checkpoint_replay(
                     retriever,
                 ),
             )
-            params = unpack_head_params(load_params(checkpoint))
+            params = unpack_head_params(weights)
             expected = init_params(model, config.training.seed)
             if jax.tree.structure(params) != jax.tree.structure(expected):
                 raise ValueError("Checkpoint parameter structure differs from A4")
@@ -248,30 +366,47 @@ def checkpoint_replay(
                     raise ValueError(
                         "Invalid checkpoint parameter shape, dtype or value"
                     )
-            optimizer = optax.chain(
-                optax.clip_by_global_norm(original.max_grad_norm),
-                optax.adam(config.training.learning_rate),
+            optimizer = (
+                None
+                if internal_metrics
+                else optax.chain(
+                    optax.clip_by_global_norm(original.max_grad_norm),
+                    optax.adam(config.training.learning_rate),
+                )
             )
-            leaves, tree = jax.tree.flatten(optimizer.init(params))
-            with np.load(checkpoint, allow_pickle=False) as archive:
-                if {name for name in archive.files if name.startswith("opt/")} != {
-                    f"opt/leaf_{i}" for i in range(len(leaves))
-                }:
-                    raise ValueError(
-                        "Checkpoint optimizer does not match the A4 optimizer"
-                    )
-                saved = []
-                for index, template in enumerate(leaves):
-                    value = archive[f"opt/leaf_{index}"]
-                    if (
-                        value.shape != template.shape
-                        or value.dtype != template.dtype
-                        or not np.isfinite(value).all()
-                    ):
-                        raise ValueError("Invalid optimizer state")
-                    saved.append(jnp.asarray(value))
-                checkpoint_meta = json.loads(str(archive["__metadata__"]))
+            state = None
+            if optimizer is not None:
+                leaves, tree = jax.tree.flatten(optimizer.init(params))
+                with np.load(checkpoint, allow_pickle=False) as archive:
+                    if {name for name in archive.files if name.startswith("opt/")} != {
+                        f"opt/leaf_{i}" for i in range(len(leaves))
+                    }:
+                        raise ValueError(
+                            "Checkpoint optimizer does not match the A4 optimizer"
+                        )
+                    saved = []
+                    for index, template in enumerate(leaves):
+                        value = archive[f"opt/leaf_{index}"]
+                        if (
+                            value.shape != template.shape
+                            or value.dtype != template.dtype
+                            or not np.isfinite(value).all()
+                        ):
+                            raise ValueError("Invalid optimizer state")
+                        saved.append(jnp.asarray(value))
+                state = jax.tree.unflatten(tree, saved)
             fingerprint = residual_fingerprint(model, frozen)
+            checkpoint_state_source = checkpoint_meta.get(
+                "training_state_source", "unspecified-legacy"
+            )
+            if (
+                internal_metrics
+                and mode == "runtime"
+                and "training_state_source" not in checkpoint_meta
+            ):
+                # Runtime checkpoints record this identity in meta.json and
+                # results.json, but omit it from the final head archive.
+                checkpoint_state_source = training_state_source
             if (
                 checkpoint_meta["bank_snapshot_sha256"] != bank.input_snapshot_sha256
                 or any(
@@ -279,13 +414,11 @@ def checkpoint_replay(
                     for record in (checkpoint_meta, result)
                 )
                 or checkpoint_meta["updates"] != result["updates"]
-                or checkpoint_meta.get("training_state_source", "unspecified-legacy")
-                != training_state_source
+                or checkpoint_state_source != training_state_source
             ):
                 raise ValueError(
                     "Checkpoint bank, frozen residual, update or training-state identity mismatch"
                 )
-            state = jax.tree.unflatten(tree, saved)
             before = [
                 np.asarray(value).copy() for value in jax.tree.leaves((params, state))
             ]

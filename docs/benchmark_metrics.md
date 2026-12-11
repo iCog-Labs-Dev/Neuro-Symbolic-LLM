@@ -212,8 +212,21 @@ The shared metric inventory is:
 | Non-finite updates | Reported as `0` for completed runs because the A4 trainer aborts on the first non-finite value; failed/aborted runs are counted separately | Not tracked as A4 counter |
 | On-domain KL drift, token accuracy | Measured from `metrics/a4` representation reports on source-disjoint probe windows (`kl_base_to_model`, `next_token_accuracy`) | Shared evaluator |
 | Calibration ECE | N/A: A4 representation probes do not emit calibration bins | Shared evaluator |
-| Residual compressibility, task-gradient conflict, ablation metrics | N/A: A4 has no shared A1-A3 task/rank sweep or ablation protocol | Shared evaluator |
-| Residual direction redundancy | Computed without a forward pass from `params/a3-frozen.npz`; labeled as inherited from the frozen A3 residual | Shared evaluator |
+| Residual compressibility | Matched A4 runs at different continuous residual ranks, grouped by mode, arm and verified data and settings. Improvement is frozen-base validation CE minus full A4 validation CE on the same targets. Uses the highest available matched rank as reference and the shared minimum-improvement rule. | Shared evaluator |
+| Task-gradient conflict | At the final checkpoint, differentiate mean batch CE on the first fixed evaluation-sized sample of each task's training blocks. Compute the shared pairwise `max(0, -cosine)` on the resulting gradients of `W_sym`, `b_sym` and `U_out` across layers. The residual stays frozen, padding is masked, and the alignment-only value predictor does not enter deployment CE. No updates are performed. Requires at least two finite, nonzero task gradients. | Shared evaluator |
+| Residual direction redundancy | Shared read/write cosine redundancy of the actual A/B matrices in the A4 checkpoint's frozen companion archive. The evaluator verifies their fingerprint against both the final head checkpoint and training result. Symbolic projections do not form an A/B rank factorization. | Shared evaluator |
+| Ablation prediction MAE and Spearman | Shared diagonal empirical-Fisher predictor and held-out CE interventions on continuous rank channels with the trained symbolic head active. Each intervention zeros one row of B and reruns retrieval. The local gate gradient treats retrieved candidates as fixed, as in deployment differentiation. Symbolic-head and alignment-only value-predictor ablations are N/A under this predictor. | Shared evaluator |
+
+Benchmark `evaluate` writes these read-only measurements to
+`evaluation_artifacts/<run-id>/internal/result.json` and includes them in
+`evaluation.json`. Existing completed checkpoints can be evaluated with their
+recorded model, data, bank and retrieval backend available. Runtime benchmark
+checkpoints use the token split fingerprints saved with the A3 pairing.
+Evaluation measures the current checkout's deployment and records any changed
+training source paths in the artifact. A standalone aligned run has one training
+task. Ablation requires held-out test targets, and Spearman requires at least
+two nonconstant paired effects.
+The report includes the reason when a measurement is unavailable.
 
 A4-specific retrieval, representation, and latency measurements remain the
 real outputs of `metrics/a4` and are included as columns in the existing
@@ -223,8 +236,8 @@ key alignment NLL, value squared error, writeback ratios, ANN exact-ID agreement
 gradient norm mean/max, run wall time, and non-finite update accounting) appear
 in the A4 stage-specific report under `A4 Run Evidence` (with `Mean seen loss`
 next to backward transfer). A1-A3 show N/A for A4-only metrics with explicit
-reasons. Values are aggregated only from recorded A4 result artifacts; they are
-not recomputed or approximated. Missing optional diagnostic or sequential metrics
+reasons. Probe and latency values are aggregated from their recorded artifacts.
+Missing optional diagnostic or sequential metrics
 (including step time, latency, key/value loss, and mean seen loss when absent in
 `runtime_sequential`) render as N/A with their reason in the evidence N/A column
 and A4 detail table; no missing value is converted to `None`, `NaN`, or a
