@@ -29,12 +29,13 @@ wrong arguments and wrong predicates.
 
 ## Rules that were removed
 
-The issue asked for two more text rules. Both were built, measured and removed
-because they were close to random:
+The issue asked for two more text rules. Both were built and measured. They were
+removed because they did not help:
 
 - Argument entity mentioned in the evidence: flagged 93 assertions, 45% really
   wrong (47% at random).
-- Numbers and dates in the evidence: flagged 4 assertions, 25% really wrong.
+- Numbers and dates in the evidence: flagged only 4 assertions, 1 of them
+  really wrong. Too few to judge, so it was removed.
 
 Because fuzzy matching was only needed for these rules, `rapidfuzz` is not used.
 
@@ -48,11 +49,6 @@ Best recall of any method, by label code:
 - S02 (modality): 5%
 - S03 (factuality or scope), 44 cases: 7%
 
-These need real understanding of the sentence. NLI was the best at argument
-errors but still missed about 90% of them.
+These need real understanding of the sentence. On A03, the biggest group, NLI
+was the best but still missed about 90%.
 
-## Not yet covered
-
-- Results on the hand-checked subset: the tool supports it
-  (`--hand-checked`), but the list of hand-checked labels is not available yet.
-- `missing_information` (whole-document findings) is not implemented.
