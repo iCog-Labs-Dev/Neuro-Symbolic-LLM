@@ -26,3 +26,33 @@ threshold and is not recommended.
 
 No method is strong: each misses at least 87% of the wrong assertions, mainly
 wrong arguments and wrong predicates.
+
+## Rules that were removed
+
+The issue asked for two more text rules. Both were built, measured and removed
+because they were close to random:
+
+- Argument entity mentioned in the evidence: flagged 93 assertions, 45% really
+  wrong (47% at random).
+- Numbers and dates in the evidence: flagged 4 assertions, 25% really wrong.
+
+Because fuzzy matching was only needed for these rules, `rapidfuzz` is not used.
+
+## Errors no method catches well
+
+Best recall of any method, by label code:
+
+- T01 (entity type): 0%
+- A03 (arguments), 77 cases: 10%
+- P01 (predicate), 45 cases: 4%
+- S02 (modality): 5%
+- S03 (factuality or scope), 44 cases: 7%
+
+These need real understanding of the sentence. NLI was the best at argument
+errors but still missed about 90% of them.
+
+## Not yet covered
+
+- Results on the hand-checked subset: the tool supports it
+  (`--hand-checked`), but the list of hand-checked labels is not available yet.
+- `missing_information` (whole-document findings) is not implemented.
