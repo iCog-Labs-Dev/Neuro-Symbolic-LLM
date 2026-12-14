@@ -65,8 +65,13 @@ def save(
     progress: dict[str, int],
     fingerprint: str,
     context: ParallelContext,
+    rng_state: dict[str, Any] | None = None,
 ) -> None:
-    """Write the checkpoint next to the old one, then swap it in."""
+    """Write the checkpoint next to the old one, then swap it in.
+
+    ``rng_state`` must belong to the same moment as ``progress``; it defaults
+    to the current random state.
+    """
     staging = directory.with_name(directory.name + ".tmp")
     previous = directory.with_name(directory.name + ".old")
 
@@ -76,7 +81,10 @@ def save(
     barrier(context)
 
     # Save each rank's random state so a resumed run matches an uninterrupted one.
-    torch.save(_rng_state(), staging / _RNG_STATE.format(rank=context.rank))
+    torch.save(
+        rng_state if rng_state is not None else current_rng_state(),
+        staging / _RNG_STATE.format(rank=context.rank),
+    )
     model_state, optimizer_state = get_state_dict(model, optimizer, options=_OPTIONS)
     if torch.cuda.is_available():
         # Release cached GPU memory: NCCL allocates new buffers for the save
@@ -163,7 +171,8 @@ def load(
     return dict(trainer_state["progress"])
 
 
-def _rng_state() -> dict[str, Any]:
+def current_rng_state() -> dict[str, Any]:
+    """This process's random state (Python, torch, and CUDA when in use)."""
     state: dict[str, Any] = {
         "python": random.getstate(),
         "torch": torch.get_rng_state(),

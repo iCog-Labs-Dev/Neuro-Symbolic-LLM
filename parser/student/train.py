@@ -670,9 +670,12 @@ def _train(
     training_prompt_version = _catalog_training_prompt_version(catalog)
 
     use_bf16 = bf16 and torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+    # One precision for all ranks: it sets the model dtype and the memory
+    # estimate, so BF16 only if every GPU supports it.
+    use_bf16 = bool(distributed.smallest_across_ranks(context, int(use_bf16)))
 
     if bf16 and not use_bf16:
-        print("  BF16 is unavailable on the current device; using float32")
+        print("  BF16 is unavailable on at least one device; using float32")
 
     seed = train_cfg.get("seed", 42)
     torch.manual_seed(seed)
@@ -1026,6 +1029,7 @@ def _train(
             progress=progress,
             fingerprint=fingerprint,
             context=context,
+            rng_state=rng_at_progress,
         )
 
     def out_of_memory(epoch: int, batch_index: int) -> RuntimeError:
@@ -1075,6 +1079,10 @@ def _train(
     total_correct = 0
     total_tokens = 0
     last_checkpoint_time = time.monotonic()
+    # Random state at the moment `progress` describes. An out-of-memory save
+    # comes after the failed batches drew dropout masks, so it must not use
+    # the current state.
+    rng_at_progress = checkpoint.current_rng_state()
 
     for epoch in range(progress["epoch"], train_cfg["epochs"]):
         print(
@@ -1160,6 +1168,7 @@ def _train(
                     micro_batches_done=batch_index + 1,
                     updates_done=progress["updates_done"] + 1,
                 )
+                rng_at_progress = checkpoint.current_rng_state()
 
                 due = bool(
                     checkpoint_every_updates
@@ -1269,6 +1278,7 @@ def _train(
 
         if checkpointing and epoch + 1 < train_cfg["epochs"]:
             progress.update(epoch=epoch + 1, micro_batches_done=0)
+            rng_at_progress = checkpoint.current_rng_state()
             save_checkpoint()
             last_checkpoint_time = time.monotonic()
 

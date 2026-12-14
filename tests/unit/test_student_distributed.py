@@ -231,3 +231,26 @@ def test_resume_restores_random_state(tmp_path):
     checkpoint.load(directory, fingerprint="run", context=SINGLE, **options)
 
     torch.testing.assert_close(torch.rand(4), expected)
+
+
+def test_checkpoint_saves_the_given_random_state(tmp_path):
+    model, optimizer, scheduler = _training_state()
+    directory = checkpoint.checkpoint_directory(tmp_path)
+    options = {"model": model, "optimizer": optimizer, "scheduler": scheduler}
+    torch.manual_seed(123)
+    at_update = checkpoint.current_rng_state()
+    expected = torch.rand(4)
+    torch.rand(10)  # failed batches drew more numbers before the save
+    checkpoint.save(
+        directory,
+        progress={},
+        fingerprint="run",
+        context=SINGLE,
+        rng_state=at_update,
+        **options,
+    )
+
+    torch.manual_seed(999)
+    checkpoint.load(directory, fingerprint="run", context=SINGLE, **options)
+
+    torch.testing.assert_close(torch.rand(4), expected)

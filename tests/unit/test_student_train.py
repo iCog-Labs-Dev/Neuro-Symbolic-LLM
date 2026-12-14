@@ -416,6 +416,59 @@ def test_out_of_memory_keeps_last_update_and_explains_fix(
     }
 
 
+def test_out_of_memory_saves_the_random_state_of_the_last_update(
+    run_training, monkeypatch, tmp_path
+):
+    from parser.student import checkpoint
+
+    original_step = training.standard_causal_lm_step
+    states = []
+
+    def step_with_dropout_until_oom(*args, **kwargs):
+        states.append(torch.get_rng_state())
+        if len(states) == 4:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+        torch.rand(8)  # stands in for this batch's dropout masks
+        return original_step(*args, **kwargs)
+
+    monkeypatch.setattr(
+        training, "standard_causal_lm_step", step_with_dropout_until_oom
+    )
+    with pytest.raises(RuntimeError, match="GPU out of memory"):
+        run_training(gradient_accumulation_steps=2)
+
+    saved = torch.load(
+        checkpoint.checkpoint_directory(tmp_path) / "rng_rank0.pt",
+        weights_only=False,
+    )
+    # Update 1 ends after batch 2, so a resume replays batch 3 from this state.
+    torch.testing.assert_close(saved["torch"], states[2])
+
+
+@pytest.mark.parametrize(
+    "every_rank_supports_bf16, expected",
+    [(True, torch.bfloat16), (False, torch.float32)],
+)
+def test_all_ranks_load_the_model_in_one_precision(
+    run_training, monkeypatch, every_rank_supports_bf16, expected
+):
+    from parser.student import distributed
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
+    shared = []
+
+    def smallest_across_ranks(context, value):
+        shared.append(value)
+        return value if every_rank_supports_bf16 else 0
+
+    monkeypatch.setattr(distributed, "smallest_across_ranks", smallest_across_ranks)
+    *_, loaded = run_training(stop_after_load=True, bf16=True)
+
+    assert shared == [1]  # this GPU supports BF16; the group decides
+    assert loaded["torch_dtype"] == expected
+
+
 def test_out_of_memory_message_suggests_only_what_applies(run_training, monkeypatch):
     def out_of_memory(*args, **kwargs):
         raise torch.cuda.OutOfMemoryError("CUDA out of memory")
