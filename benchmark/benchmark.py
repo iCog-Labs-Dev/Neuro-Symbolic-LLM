@@ -1363,6 +1363,7 @@ def _result_record(raw: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
         "heldout_tasks": run.get("heldout_tasks", []),
         "condition_sha256": run.get("condition_sha256"),
         "domains": domains,
+        "final_mean_loss": final_mean_loss,
         "domain_loss_improvement": final_improvement,
         "loss_improvement": (
             base_mean_loss - final_mean_loss
