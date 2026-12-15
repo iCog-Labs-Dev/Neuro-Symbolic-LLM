@@ -72,6 +72,7 @@ def train(
     config: TrainingConfig,
     writer: RunWriter,
     eval_fn: Callable,
+    evaluation_tasks: Sequence[Any] | None = None,
     pc_gradient_fn: Callable | None = None,
     checkpoint_fn: Callable | None = None,
     after_task_fn: Callable | None = None,
@@ -96,7 +97,12 @@ def train(
     if pc_gradient_fn is None and (forward_fn is None or loss_fn is None):
         raise ValueError("forward_fn and loss_fn are required for standard training.")
 
-    names = [task.name for task in tasks]
+    eval_tasks = (
+        tuple(evaluation_tasks) if evaluation_tasks is not None else tuple(tasks)
+    )
+    if not eval_tasks:
+        raise ValueError("At least one evaluation task is required.")
+    names = [task.name for task in eval_tasks]
 
     optimizer_state = optimizer.init(params)
 
@@ -117,7 +123,7 @@ def train(
 
         results = {}
 
-        for task in tasks:
+        for task in eval_tasks:
             result = eval_fn(
                 params,
                 task.eval_set,
