@@ -30,6 +30,7 @@ class A3GraphResult:
     n_pred: Any
     z_star: dict[int, jax.Array]
     pred: dict[int, jax.Array]
+    state: Any = None  # final graph state after the last refresh (used by the true-PC model)
 
 
 def build_a3_graph(
@@ -253,6 +254,7 @@ def infer_and_compute_grads(
         n_pred=n_pred,
         z_star=z_star,
         pred=pred,
+        state=state,
     )
 
 

@@ -57,10 +57,13 @@ log = logging.getLogger("stage_a3")
 # ---------------------------------------------------------------------
 
 
-def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+def parse_args(
+    argv: Sequence[str] | None = None,
+    default_config: Path = DEFAULT_CONFIG,
+) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
 
-    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--config", type=Path, default=default_config)
     parser.add_argument("--model", type=str, default=None)
     parser.add_argument("--rank", type=int, default=None)
 
@@ -245,6 +248,9 @@ def run_one(
     n_frozen: int,
     run_name: str,
     start_time: float,
+    model_cls=A3Model,
+    stage: str = "A3",
+    tag: str = "a3hybrid",
 ) -> int:
     train_cfg = cfg.training
     objective: A3HybridConfig = cfg.objective
@@ -253,7 +259,7 @@ def run_one(
     # Build A3 model
     # -------------------------------------------------------------
 
-    model = A3Model(
+    model = model_cls(
         substrate,
         layers=adapter.layers,
         rank=cfg.adapter.rank,
@@ -319,7 +325,7 @@ def run_one(
             "meta.json",
             {
                 **run_metadata(),
-                "stage": "A3",
+                "stage": stage,
                 "model": train_cfg.model,
                 "num_layers": substrate.architecture.num_layers,
                 "hidden_size": substrate.architecture.hidden_size,
@@ -348,7 +354,7 @@ def run_one(
             n_frozen=n_frozen,
             run_dir=writer.dir,
             domains=domains,
-            stage="A3",
+            stage=stage,
         )
 
         log.info(
@@ -382,10 +388,10 @@ def run_one(
         # ---------------------------------------------------------
 
         writer.save_checkpoint(
-            "a3hybrid_final",
+            f"{tag}_final",
             model.adapter_params(params),
             global_step=summary["steps"],
-            stage="A3",
+            stage=stage,
             model=train_cfg.model,
             adapted_layers=list(adapter.layers),
             rank=cfg.adapter.rank,
@@ -454,17 +460,26 @@ def run_one(
 # ---------------------------------------------------------------------
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    config_cls=A3HybridConfig,
+    objective_section: str = "a3_hybrid",
+    model_cls=A3Model,
+    default_config: Path = DEFAULT_CONFIG,
+    tag: str = "a3hybrid",
+    stage: str = "A3",
+) -> int:
     configure_logging(level=logging.INFO)
 
-    args = parse_args(argv)
+    args = parse_args(argv, default_config)
     start_time = time.time()
 
     cfg = apply_overrides(
         load_configs(
             args.config,
-            A3HybridConfig,
-            objective_section="a3_hybrid",
+            config_cls,
+            objective_section=objective_section,
         ),
         args,
     )
@@ -535,7 +550,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Multiple inference-step experiments
     # -------------------------------------------------------------
 
-    base_name = args.run_name or default_run_name("a3hybrid")
+    base_name = args.run_name or default_run_name(tag)
 
     inference_steps = args.K if args.K is not None else [cfg.objective.infer_steps]
 
@@ -568,6 +583,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             n_frozen,
             run_name,
             start_time,
+            model_cls=model_cls,
+            stage=stage,
+            tag=tag,
         )
 
     return status
