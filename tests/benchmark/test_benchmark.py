@@ -1,4 +1,4 @@
-﻿"""Benchmark CLI, measurement, provenance and visualization regression tests."""
+"""Benchmark CLI, measurement, provenance and visualization regression tests."""
 
 from __future__ import annotations
 

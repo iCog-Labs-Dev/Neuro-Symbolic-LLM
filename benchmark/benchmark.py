@@ -1,4 +1,4 @@
-﻿"""Plan, train and evaluate Stage A benchmarks. Run with python -m benchmark.benchmark."""
+"""Plan, train and evaluate Stage A benchmarks. Run with python -m benchmark.benchmark."""
 
 from __future__ import annotations
 
