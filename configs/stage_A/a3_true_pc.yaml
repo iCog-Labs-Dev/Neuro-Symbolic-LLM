@@ -1,0 +1,23 @@
+# Stage A3, true local-state predictive coding (FabricPC, one node per frozen block).
+adapter:
+  activation: identity
+  alpha: 16
+  init_std: null
+  late_start: null
+  late_end: null
+  layers: null
+  seed: 42
+
+training:
+  learning_rate: 1.0e-3
+
+a3_hybrid:
+  infer_steps: 8          
+  eta_z: 0.001           
+  sigma2: 1.0             
+  sigma_h2: 1.0          
+  lambda_kl: 0.0          
+  predictor_init_std: 0.01
+  projection_init_std: 0.001  
+  delta_states: true     
+  grad_rms: 0.001         
