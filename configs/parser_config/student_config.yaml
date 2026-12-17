@@ -14,12 +14,17 @@ data:
 
 training:
   epochs: 3
-  batch_size: 4
-  gradient_accumulation_steps: 4
+  batch_size: 2
+  gradient_accumulation_steps: 8
   learning_rate: 0.00002
   lr_scheduler: cosine
   bf16: true
   seed: 42
+  # auto | single | ddp | fsdp (auto picks from the GPUs and the method)
+  parallel: auto
+  # Resume points; 0 disables a trigger.
+  checkpoint_every_updates: 50
+  checkpoint_every_minutes: 30
 
 lora:
   r: 16

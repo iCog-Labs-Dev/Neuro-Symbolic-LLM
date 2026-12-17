@@ -7,6 +7,7 @@ import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from parser.semantic.dataset import (
     split_pairs,
@@ -407,7 +408,7 @@ def _run_train_student(arguments: argparse.Namespace) -> None:
     print(f"  Method: {arguments.method}")
     print(f"  Output: {arguments.output_dir}")
 
-    training_options = {}
+    training_options: dict[str, Any] = {}
     if arguments.training_config is not None:
         training_options["config_path"] = str(arguments.training_config)
     train(
@@ -672,7 +673,7 @@ def _run_e2e(arguments: argparse.Namespace) -> int:
             raise ValueError(
                 "Training and extraction must use the same ontology manifest"
             )
-        options = (
+        options: dict[str, Any] = (
             {"config_path": str(arguments.training_config)}
             if arguments.training_config
             else {}

@@ -16,7 +16,10 @@ from typing import Any
 
 from parser.semantic.document_metadata import document_metadata, metadata_path
 from parser.semantic.schema import SourceDocument
-from parser.semantic.semantic_parser import ReferenceSemanticParser
+from parser.semantic.semantic_parser import (
+    ModelOutputTruncatedError,
+    ReferenceSemanticParser,
+)
 
 _SOURCE_FIELDS = frozenset({"document_id", "corpus_id", "source_text"})
 _IDENTIFIER = re.compile(r"^[^\s]+$")
@@ -294,7 +297,9 @@ def export_catalog_documents(
                                     source_text=text,
                                 )
                             )
-                        except ValueError as error:
+                        # A truncated answer is a problem with this document,
+                        # not with the backend, so it is rejected like the rest.
+                        except (ValueError, ModelOutputTruncatedError) as error:
                             write(
                                 "rejected",
                                 json.dumps(
