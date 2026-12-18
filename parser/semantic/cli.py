@@ -41,6 +41,22 @@ def add_catalog_arguments(arguments: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_correction_argument(arguments: argparse.ArgumentParser) -> None:
+    """Allow a per-document correction budget on teacher commands."""
+
+    def budget(value: str) -> int:
+        if not value.isdecimal():
+            raise argparse.ArgumentTypeError("must be a nonnegative integer")
+        return int(value)
+
+    arguments.add_argument(
+        "--max-corrections",
+        type=budget,
+        metavar="N",
+        help="maximum teacher corrections per document (0 disables, default: profile or 1)",
+    )
+
+
 def add_document_export_arguments(arguments: argparse.ArgumentParser) -> None:
     """Register source, output, and operational export options."""
     arguments.add_argument(
@@ -89,6 +105,7 @@ def add_document_export_arguments(arguments: argparse.ArgumentParser) -> None:
     arguments.add_argument(
         "--corpus-id", help="namespace for sentence or manifest inputs"
     )
+    _add_correction_argument(arguments)
     add_document_target_arguments(arguments)
 
 
@@ -159,6 +176,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
         default="json",
         help="parse-result JSON or its derived MeTTa view",
     )
+    _add_correction_argument(parse)
     add_catalog_arguments(parse)
     convert = commands.add_parser(
         "convert-to-pairs",
@@ -247,6 +265,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
         "e2e",
         help="teacher extraction, source-disjoint splits, student training, and held-out evaluation",
     )
+    _add_correction_argument(e2e)
     sources = e2e.add_mutually_exclusive_group()
     sources.add_argument("--input", type=Path, help="sentence TXT or source JSONL")
     sources.add_argument("--sentences", nargs="+", help="sentences supplied directly")
@@ -310,6 +329,7 @@ def _run_parse(arguments: argparse.Namespace) -> None:
     parser = build_reference_semantic_parser(
         arguments.config,
         profile_name=arguments.profile,
+        max_corrections=arguments.max_corrections,
         catalog=command_catalog(arguments),
     )
     _print_document(
@@ -599,6 +619,7 @@ def _run_e2e(arguments: argparse.Namespace) -> int:
                 argparse.Namespace(
                     config=arguments.config,
                     profile=arguments.profile,
+                    max_corrections=arguments.max_corrections,
                     input=input_path,
                     output=documents,
                     rejected_output=root / "rejected.jsonl",

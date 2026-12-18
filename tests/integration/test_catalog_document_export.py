@@ -57,12 +57,13 @@ def _answer(*, prompt: str, model: str) -> str:
     return json.dumps(target(_source_text(prompt)))
 
 
-def _parser(generate=_answer, catalog=None, model_name="teacher-model"):
+def _parser(generate=_answer, catalog=None, model_name="teacher-model", **config):
     return ReferenceSemanticParser(
         backend=CallableBackend(generate, provider_name="test-provider"),
         config=SemanticParserConfig(
             model_name=model_name,
             enable_routing=False,
+            **config,
         ),
         catalog=catalog,
     )
@@ -248,6 +249,102 @@ def test_truncated_answer_rejects_only_that_document(tmp_path: Path) -> None:
     rejection = json.loads(rejected_path.read_text(encoding="utf-8"))
     assert rejection["line_number"] == 2
     assert "output-token limit" in rejection["error"]
+
+
+def test_truncated_correction_rejects_only_that_document(tmp_path):
+    source = tmp_path / "source.jsonl"
+    source.write_text(
+        _source_line("doc-1", "Mira left.")
+        + "\n"
+        + _source_line("doc-2", "Sol arrived."),
+        encoding="utf-8",
+    )
+    output = tmp_path / "accepted.jsonl"
+    rejected = tmp_path / "rejected.jsonl"
+    calls = []
+
+    def generate(*, prompt, model):
+        calls.append(prompt)
+        if "## VALIDATION CORRECTION" in prompt:
+            raise OutputTruncatedError("output-token limit")
+        if "Mira left." in prompt:
+            return "{}"
+        return _answer(prompt=prompt, model=model)
+
+    summary = export_catalog_documents(
+        _parser(generate, max_corrections=3),
+        input_path=source,
+        output_path=output,
+        rejected_path=rejected,
+    )
+    assert len(calls) == 3
+    assert (summary.accepted, summary.rejected) == (1, 1)
+    assert json.loads(output.read_text())["document"]["document_id"] == "doc-2"
+    rejection = json.loads(rejected.read_text())
+    assert rejection["line_number"] == 1
+    assert "output-token limit" in rejection["error"]
+
+
+@pytest.mark.parametrize("command", ["export-documents", "build-dataset", None])
+def test_export_commands_use_the_requested_correction_budget(
+    command, tmp_path, monkeypatch
+):
+    source = tmp_path / "source.jsonl"
+    annotations = {"source_dataset": "pilot", "source_domain": "news"}
+    source.write_text(
+        json.dumps({"text": "Mira left.", **annotations}), encoding="utf-8"
+    )
+    output = tmp_path / "results.jsonl"
+    calls = []
+
+    def generate(*, prompt, model):
+        calls.append(prompt)
+        return "{}" if len(calls) < 3 else json.dumps(target("Mira left."))
+
+    monkeypatch.setattr(
+        model_config, "create_backend", lambda profile: CallableBackend(generate)
+    )
+    main = cli.main if command else catalog_document_cli.main
+    args = [command] if command else []
+    args.extend(
+        ["--input", str(source), "--output", str(output), "--max-corrections", "2"]
+    )
+    assert main(args) == 0
+    assert len(calls) == 3
+    assert all("## VALIDATION CORRECTION" in prompt for prompt in calls[1:])
+    document = json.loads(output.read_text())["document"]
+    assert document["source_text"] == "Mira left."
+    metadata = json.loads((tmp_path / "results.metadata.jsonl").read_text())
+    assert metadata["document_id"] == document["document_id"]
+    assert metadata["corpus_id"] == document["corpus_id"] == "pilot"
+    assert annotations.items() <= metadata.items()
+
+
+def test_e2e_applies_budget_to_teacher_export(tmp_path, monkeypatch, capsys):
+    calls = []
+
+    def generate(*, prompt, model):
+        calls.append(prompt)
+        return "{}"
+
+    monkeypatch.setattr(
+        model_config, "create_backend", lambda profile: CallableBackend(generate)
+    )
+    status = cli.main(
+        [
+            "e2e",
+            "--sentences",
+            "Mira left.",
+            "--output-dir",
+            str(tmp_path / "run"),
+            "--max-corrections",
+            "2",
+        ]
+    )
+    assert status == 1
+    assert "contains no examples" in capsys.readouterr().err
+    assert len(calls) == 3
+    assert all("## VALIDATION CORRECTION" in prompt for prompt in calls[1:])
 
 
 def test_cli_uses_selected_catalog_and_reports_rejection(

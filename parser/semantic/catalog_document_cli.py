@@ -47,6 +47,7 @@ def run_export(arguments: argparse.Namespace) -> int:
         parser = build_reference_semantic_parser(
             arguments.config,
             profile_name=arguments.profile,
+            max_corrections=arguments.max_corrections,
             catalog=catalog,
             model_revision=arguments.model_revision,
             require_structured_output=arguments.require_structured_output,
