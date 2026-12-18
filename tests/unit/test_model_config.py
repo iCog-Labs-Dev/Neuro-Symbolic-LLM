@@ -147,3 +147,94 @@ def test_model_env_resolves_model_and_rejects_ambiguous_profiles(
     assert "model_env" not in profile.settings
     with pytest.raises(ValueError, match="either 'model' or 'model_env'"):
         load_model_profile(config, profile_name="both")
+
+
+def test_all_teacher_profiles_have_one_explicit_correction(monkeypatch):
+    from parser.semantic import model_config
+
+    profiles = yaml.safe_load(default_model_config_path().read_text())["profiles"]
+    monkeypatch.setattr(model_config, "create_backend", lambda profile: object())
+    for name, profile in profiles.items():
+        if profile.get("role") == "student":
+            continue
+        if "model_env" in profile:
+            monkeypatch.setenv(profile["model_env"], "test-model")
+        assert profile["max_corrections"] == 1, name
+        parser = model_config.build_reference_semantic_parser(profile_name=name)
+        assert parser.max_corrections == 1, name
+
+
+@pytest.mark.parametrize(
+    "settings, override, expected",
+    [
+        ({}, None, 1),
+        ({"max_corrections": 0}, None, 0),
+        ({"max_corrections": 3}, None, 3),
+        ({"max_corrections": 3}, 0, 0),
+        ({"max_corrections": 0}, 2, 2),
+        ({"max_corrections": "invalid"}, 0, 0),
+    ],
+)
+def test_teacher_budget_precedence(monkeypatch, settings, override, expected):
+    from parser.semantic import model_config
+
+    profile = _profile("ollama", **settings)
+    monkeypatch.setattr(model_config, "load_model_profile", lambda *a, **kw: profile)
+    monkeypatch.setattr(model_config, "create_backend", lambda profile: object())
+    parser = model_config.build_reference_semantic_parser(max_corrections=override)
+    assert parser.max_corrections == expected
+
+
+@pytest.mark.parametrize("value", [-1, True, False, 1.5, 2.0, "2", "abc", None])
+def test_invalid_budget_rejected_before_backend_creation(monkeypatch, value):
+    from parser.semantic import model_config
+
+    profile = _profile("ollama", max_corrections=value)
+    monkeypatch.setattr(model_config, "load_model_profile", lambda *a, **kw: profile)
+    monkeypatch.setattr(
+        model_config, "create_backend", lambda _: pytest.fail("backend created")
+    )
+    with pytest.raises(ValueError, match="max_corrections"):
+        model_config.build_reference_semantic_parser()
+
+
+@pytest.mark.parametrize("override", [-1, False, True, 1.5, "2", "abc"])
+def test_invalid_budget_override_rejected_before_backend_creation(
+    monkeypatch, override
+):
+    from parser.semantic import model_config
+
+    monkeypatch.setattr(
+        model_config, "create_backend", lambda _: pytest.fail("backend created")
+    )
+    with pytest.raises(ValueError, match="max_corrections"):
+        model_config.build_reference_semantic_parser(
+            profile_name="ollama", max_corrections=override
+        )
+
+
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_teacher_rejects_student_before_backend_creation(
+    monkeypatch, tmp_path, checkpoint
+):
+    from parser.semantic import model_config
+    from tests.semantic_fixtures import write_checkpoint_metadata
+
+    if checkpoint:
+        write_checkpoint_metadata(tmp_path)
+        profile = model_config.ModelProfile(
+            name="unmarked",
+            provider="transformers-local",
+            model=str(tmp_path),
+            settings={},
+        )
+        monkeypatch.setattr(
+            model_config, "load_model_profile", lambda *a, **kw: profile
+        )
+    monkeypatch.setattr(
+        model_config, "create_backend", lambda _: pytest.fail("backend created")
+    )
+    with pytest.raises(ValueError, match="distilled parser"):
+        model_config.build_reference_semantic_parser(
+            profile_name="semantic_document_student", max_corrections=3
+        )

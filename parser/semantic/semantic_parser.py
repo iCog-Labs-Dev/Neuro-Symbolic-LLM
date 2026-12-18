@@ -91,10 +91,17 @@ class SemanticParserConfig:
 
     model_name: str
     enable_routing: bool = True
+    max_corrections: int = 1
 
     def __post_init__(self) -> None:
         if not self.model_name.strip():
             raise ValueError("model_name cannot be empty")
+        if (
+            not isinstance(self.max_corrections, int)
+            or isinstance(self.max_corrections, bool)
+            or self.max_corrections < 0
+        ):
+            raise ValueError("max_corrections must be a nonnegative integer")
 
 
 # ── Base Parser ────────────────────────────────────────────────────────────────
@@ -143,6 +150,18 @@ class _BaseSemanticParser:
     @property
     def model_name(self) -> str:
         return self._config.model_name
+
+    @property
+    def max_corrections(self) -> int:
+        return self._config.max_corrections
+
+    @property
+    def ontology_versions(self) -> list[str]:
+        return list(self._catalog.versions)
+
+    @property
+    def require_structured_output(self) -> bool:
+        return self._require_structured_output
 
     @property
     def prompt_version(self) -> str:
@@ -742,6 +761,59 @@ class _BaseSemanticParser:
             ) from error
         return self.clean_model_output(output)
 
+    def parse_document(
+        self,
+        document: SourceDocument,
+        *,
+        aliases: Mapping[str, str] | None = None,
+    ) -> SemanticParseResult:
+        """Each parser implements its own document pipeline."""
+        raise NotImplementedError
+
+    def parse(self, sentence: str, context: str = "") -> SemanticParseResult:
+        """Parse one sentence, using optional reference-only background."""
+        from hashlib import sha256
+
+        if not sentence.strip():
+            raise ValueError("The sentence cannot be empty")
+        document = SourceDocument(
+            document_id="text-"
+            + sha256(
+                ((context + "\0") if context else "").encode("utf-8")
+                + sentence.encode("utf-8")
+            ).hexdigest(),
+            corpus_id="interactive",
+            source_text=sentence,
+            context=context,
+        )
+        return self.parse_document(document)
+
+
+# ── Reference Parser (Teacher) ───────────────────────────────────────────────
+
+
+class ReferenceSemanticParser(_BaseSemanticParser):
+    """Reference model parser for offline annotation and dataset generation."""
+
+    parser_role = "reference"
+
+    def __init__(
+        self,
+        *,
+        backend: ModelBackend,
+        config: SemanticParserConfig,
+        catalog: OntologyCatalog | None = None,
+        model_revision: str | None = None,
+        require_structured_output: bool = False,
+    ):
+        super().__init__(
+            backend=backend,
+            config=config,
+            catalog=catalog,
+            model_revision=model_revision,
+            require_structured_output=require_structured_output,
+        )
+
     def generate_extraction_payload(
         self,
         document: SourceDocument,
@@ -860,7 +932,7 @@ class _BaseSemanticParser:
         *,
         aliases: Mapping[str, str] | None = None,
     ) -> SemanticParseResult:
-        """Parse with one bounded correction attempt for invalid teacher output."""
+        """Parse a teacher extraction and correct it once if enabled."""
 
         catalog = self._catalog
 
@@ -932,8 +1004,7 @@ class _BaseSemanticParser:
                 SemanticParseError,
                 ValidationError,
             ) as first_error:
-                # The distilled student does not perform teacher retries.
-                if self.parser_role != "reference":
+                if self.max_corrections == 0:
                     raise
 
                 # Call 3 (only on failure): request corrected extraction.
@@ -967,50 +1038,6 @@ class _BaseSemanticParser:
             raise SemanticParseError(
                 f"Document {document.document_id!r}: {error}"
             ) from error
-
-    def parse(self, sentence: str, context: str = "") -> SemanticParseResult:
-        """Parse one sentence, using optional reference-only background."""
-        from hashlib import sha256
-
-        if not sentence.strip():
-            raise ValueError("The sentence cannot be empty")
-        document = SourceDocument(
-            document_id="text-"
-            + sha256(
-                ((context + "\0") if context else "").encode("utf-8")
-                + sentence.encode("utf-8")
-            ).hexdigest(),
-            corpus_id="interactive",
-            source_text=sentence,
-            context=context,
-        )
-        return self.parse_document(document)
-
-
-# ── Reference Parser (Teacher) ───────────────────────────────────────────────
-
-
-class ReferenceSemanticParser(_BaseSemanticParser):
-    """Reference model parser for offline annotation and dataset generation."""
-
-    parser_role = "reference"
-
-    def __init__(
-        self,
-        *,
-        backend: ModelBackend,
-        config: SemanticParserConfig,
-        catalog: OntologyCatalog | None = None,
-        model_revision: str | None = None,
-        require_structured_output: bool = False,
-    ):
-        super().__init__(
-            backend=backend,
-            config=config,
-            catalog=catalog,
-            model_revision=model_revision,
-            require_structured_output=require_structured_output,
-        )
 
 
 # ── Distilled Parser (Student) ──────────────────────────────────────────────
@@ -1084,6 +1111,7 @@ class DistilledSemanticParser(_BaseSemanticParser):
         # Create config
         config = SemanticParserConfig(
             model_name=self.metadata.get("base_model", "unknown"),
+            max_corrections=0,
         )
 
         # Initialize base class with model and tokenizer

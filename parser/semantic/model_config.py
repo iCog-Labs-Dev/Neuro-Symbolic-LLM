@@ -24,7 +24,7 @@ from typing import Any
 
 import yaml
 
-from parser.ontology.catalog import OntologyCatalog, load_ontology_catalog
+from parser.ontology.catalog import OntologyCatalog
 from parser.semantic.backends import (
     AnthropicBackend,
     GeminiBackend,
@@ -297,6 +297,7 @@ def build_reference_semantic_parser(
     catalog: OntologyCatalog | None = None,
     model_revision: str | None = None,
     require_structured_output: bool = False,
+    max_corrections: int | None = None,
 ) -> ReferenceSemanticParser:
     """Build a reference parser using the active YAML model profile."""
     profile = load_model_profile(config_path, profile_name=profile_name)
@@ -304,15 +305,21 @@ def build_reference_semantic_parser(
         profile.settings.get("role") == "student"
         or (Path(profile.model) / "training_metadata.json").is_file()
     ):
-        from parser.semantic.catalog_student import validate_catalog_student_checkpoint
-
-        validate_catalog_student_checkpoint(
-            profile.model,
-            catalog=catalog if catalog is not None else load_ontology_catalog(),
+        raise ValueError(
+            "Student profiles and checkpoints require the distilled parser"
         )
+
+    config = SemanticParserConfig(
+        model_name=profile.model,
+        max_corrections=(
+            max_corrections
+            if max_corrections is not None
+            else profile.settings.get("max_corrections", 1)
+        ),
+    )
     return ReferenceSemanticParser(
         backend=create_backend(profile),
-        config=SemanticParserConfig(model_name=profile.model),
+        config=config,
         catalog=catalog,
         model_revision=model_revision,
         require_structured_output=require_structured_output,

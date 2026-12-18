@@ -43,7 +43,7 @@ class FakeBackend:
 
 
 def _teacher(
-    output: str, *, catalog=None, error: Exception | None = None
+    output: str, *, catalog=None, error: Exception | None = None, **config
 ) -> tuple[ReferenceSemanticParser, FakeBackend]:
     backend = FakeBackend(output, error=error)
     parser = ReferenceSemanticParser(
@@ -51,6 +51,7 @@ def _teacher(
         config=SemanticParserConfig(
             model_name="teacher-model",
             enable_routing=False,
+            **config,
         ),
         catalog=catalog,
     )
@@ -149,12 +150,34 @@ def test_parser_config_rejects_empty_model_name() -> None:
         )
 
 
+@pytest.mark.parametrize("budget", [0, 1, 3])
+def test_parser_config_accepts_nonnegative_correction_budgets(budget):
+    config = SemanticParserConfig(model_name="teacher", max_corrections=budget)
+    assert config.max_corrections == budget
+
+
+@pytest.mark.parametrize("budget", [-1, False, True, 1.5, 2.0, "2", "abc", None])
+def test_parser_config_rejects_invalid_correction_budgets(budget):
+    with pytest.raises(ValueError, match="max_corrections"):
+        SemanticParserConfig(model_name="teacher", max_corrections=budget)
+
+
+@pytest.mark.parametrize("settings, calls", [({}, 2), ({"max_corrections": 0}, 1)])
+def test_teacher_correction_can_be_disabled(settings, calls):
+    parser, backend = _teacher("{}", **settings)
+    with pytest.raises(SemanticParseError, match="at least one assertion or rule"):
+        parser.parse("Mira left.")
+    assert len(backend.calls) == calls
+
+
 def test_prompt_contains_source_context_and_selected_catalog() -> None:
     catalog = load_ontology_catalog(modules=("upper",))
     parser, _ = _teacher(json.dumps(target("Mira left.")), catalog=catalog)
 
     prompt = parser.build_document_prompt("Mira left.", context="Earlier event.")
 
+    assert parser.ontology_versions == ["upper-v1"]
+    assert parser.require_structured_output is False
     assert "Ontology versions: upper-v1" in prompt.text
     assert "Background context:\nEarlier event." in prompt.text
     assert "Source text:\nMira left." in prompt.text
@@ -312,10 +335,6 @@ def distilled_student(monkeypatch, tmp_path):
     parser = DistilledSemanticParser.from_pretrained(
         str(tmp_path), max_new_tokens=42, num_beams=2
     )
-    parser._config = SemanticParserConfig(
-        model_name=parser.model_name,
-        enable_routing=False,
-    )
     return parser, tokenizer, model
 
 
@@ -333,8 +352,102 @@ def test_distilled_parser_uses_shared_prompt_and_returns_current_result(
         return_tensors="pt",
         add_special_tokens=False,
     )
+    assert parser.max_corrections == 0
+    model.generate.assert_called_once()
     assert model.generate.call_args.kwargs["max_new_tokens"] == 42
     assert model.generate.call_args.kwargs["num_beams"] == 2
+
+
+@pytest.mark.parametrize("changed_quotes", [1, 2])
+def test_student_restores_each_quote_once(distilled_student, changed_quotes):
+    parser, tokenizer, model = distilled_student
+    source = "Mira left."
+    payload = target(source)
+    payload["entities"][0]["mention"]["text"] = "MIRA left."
+    if changed_quotes == 2:
+        payload["assertions"][0]["evidence"][0]["text"] = "Mira LEFT."
+    tokenizer.decode.return_value = json.dumps(payload)
+
+    result = parser.parse(source)
+
+    assert result.extraction.entities[0].mention.text == source
+    assert result.extraction.assertions[0].evidence[0].text == source
+    kinds = [repair.kind for repair in result.provenance.repairs]
+    assert kinds == ["quote_case"] * changed_quotes
+    model.generate.assert_called_once()
+
+
+def test_student_normalizes_and_repairs_catalog_predicates(distilled_student):
+    parser, tokenizer, model = distilled_student
+    source = "Mira owns a car."
+    tokenizer.decode.return_value = json.dumps(_has_payload(source))
+
+    result = parser.parse(source)
+
+    assertion = result.extraction.assertions[0]
+    assert assertion.arguments[0].role == "owner"
+    assert assertion.relation is None and assertion.fallback is False
+    assert [r.kind for r in result.provenance.repairs] == ["predicate_contract"]
+    model.generate.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "source, predicate, reason",
+    [
+        ("Mira left.", "InventedPredicate", "Unknown semantic predicate"),
+        ("Someone else left.", "Event", "not in the source text"),
+    ],
+)
+def test_student_rejects_invalid_content_without_teacher_correction(
+    distilled_student, source, predicate, reason
+):
+    parser, tokenizer, model = distilled_student
+    payload = target(source)
+    payload["assertions"][0]["predicate"] = predicate
+    tokenizer.decode.return_value = json.dumps(payload)
+
+    with pytest.raises(SemanticParseError, match=reason):
+        parser.parse("Mira left.")
+
+    assert not hasattr(parser, "repair_extraction_payload")
+    assert not hasattr(parser, "route_document")
+    model.generate.assert_called_once()
+
+
+def test_student_ignores_teacher_budget_in_profile(
+    distilled_student, tmp_path, monkeypatch
+):
+    from parser.semantic import model_config
+
+    _, _, model = distilled_student
+    profile = model_config.ModelProfile(
+        name="student",
+        provider="transformers-local",
+        model=str(tmp_path),
+        settings={"role": "student", "max_corrections": 3},
+    )
+    monkeypatch.setattr(model_config, "load_model_profile", lambda *a, **kw: profile)
+    parser = model_config.build_distilled_semantic_parser()
+    assert parser.max_corrections == 0
+    parser.parse("Mira left.")
+    model.generate.assert_called_once()
+
+
+def test_student_cannot_generate_teacher_exports(distilled_student, tmp_path):
+    from parser.semantic.catalog_document_export import export_catalog_documents
+    from parser.semantic.dataset import SemanticDatasetBuilder
+
+    parser, _, model = distilled_student
+    with pytest.raises(ValueError, match="teacher parser"):
+        export_catalog_documents(
+            parser,
+            input_path=tmp_path / "source.txt",
+            output_path=tmp_path / "results.jsonl",
+            rejected_path=tmp_path / "rejected.jsonl",
+        )
+    with pytest.raises(ValueError, match="teacher parser"):
+        SemanticDatasetBuilder(parser)
+    model.generate.assert_not_called()
 
 
 def test_distilled_parser_rejects_old_checkpoint_before_loading_weights(

@@ -285,6 +285,27 @@ def test_cli_uses_selected_catalog_and_reports_rejection(
     assert len(rejected_path.read_text(encoding="utf-8").splitlines()) == 1
 
 
+@pytest.mark.parametrize("command", ["export-documents", "build-dataset", None])
+def test_export_commands_refuse_student_profiles(
+    command, tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(
+        model_config, "create_backend", lambda _: pytest.fail("backend created")
+    )
+    source = tmp_path / "source.txt"
+    source.write_text("Mira left.", encoding="utf-8")
+    output = tmp_path / "results.jsonl"
+    args = ["--profile", "semantic_document_student"]
+    if command:
+        args.append(command)
+    args.extend(["--input", str(source), "--output", str(output)])
+
+    main = cli.main if command else catalog_document_cli.main
+    assert main(args) == 1
+    assert "distilled parser" in capsys.readouterr().err
+    assert not output.exists()
+
+
 def test_cli_exports_results_with_the_selected_profile(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
