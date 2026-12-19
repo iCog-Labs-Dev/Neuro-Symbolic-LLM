@@ -60,6 +60,16 @@ def test_negation_inside_a_proposition_is_not_a_polarity_error() -> None:
     assert check_text(result) == []
 
 
+def test_negation_inside_a_clause_is_not_a_polarity_error() -> None:
+    result = _result(
+        "the second vendor did it, which A&E does not",
+        "positive",
+        mention="A&E",
+        entity_type="Clause",
+    )
+    assert check_text(result) == []
+
+
 def test_negation_next_to_an_ordinary_entity_is_still_flagged() -> None:
     result = _result(
         "Nora did not open the gate", "positive", mention="gate", entity_type="Entity"

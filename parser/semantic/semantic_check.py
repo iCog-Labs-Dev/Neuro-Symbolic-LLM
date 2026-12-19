@@ -44,12 +44,13 @@ def _negation_is_inner(assertion, entity_types: dict[str, str]) -> bool:
     """True when a negation word in the evidence cannot show a polarity error.
 
     The predicate Negated carries the negation itself, and an assertion that
-    links a Proposition (a clause) leaves the negation to that clause.
+    links a Proposition or a Clause (Concession, Contrast, ...) leaves the
+    negation to that clause.
     """
     if assertion.predicate == "Negated":
         return True
     return any(
-        entity_types.get(argument.entity_id) == "Proposition"
+        entity_types.get(argument.entity_id) in ("Proposition", "Clause")
         for argument in assertion.arguments
     )
 
