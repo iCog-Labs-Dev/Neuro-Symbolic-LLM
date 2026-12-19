@@ -11,15 +11,23 @@ def _result(
     modality="none",
     mention=None,
     factuality="asserted",
+    predicate="Evaluation",
+    entity_type="Entity",
 ):
     entities = (
-        [SimpleNamespace(id="e1", mention=SimpleNamespace(text=mention))]
+        [
+            SimpleNamespace(
+                id="e1",
+                entity_type=entity_type,
+                mention=SimpleNamespace(text=mention),
+            )
+        ]
         if mention
         else []
     )
     arguments = [SimpleNamespace(entity_id="e1", role="measure")] if mention else []
     assertion = SimpleNamespace(
-        predicate="Evaluation",
+        predicate=predicate,
         relation="sit",
         polarity=polarity,
         modality=modality,
@@ -35,6 +43,28 @@ def _result(
 def test_negation_with_positive_polarity_is_flagged() -> None:
     findings = check_text(_result("Nora did not open the gate", "positive"))
     assert [(f.assertion_index, f.category) for f in findings] == [(0, "polarity")]
+
+
+def test_negated_predicate_is_not_a_polarity_error() -> None:
+    result = _result("Nora did not open the gate", "positive", predicate="Negated")
+    assert check_text(result) == []
+
+
+def test_negation_inside_a_proposition_is_not_a_polarity_error() -> None:
+    result = _result(
+        "he agrees that you do not have a choice",
+        "positive",
+        mention="a choice",
+        entity_type="Proposition",
+    )
+    assert check_text(result) == []
+
+
+def test_negation_next_to_an_ordinary_entity_is_still_flagged() -> None:
+    result = _result(
+        "Nora did not open the gate", "positive", mention="gate", entity_type="Entity"
+    )
+    assert [f.category for f in check_text(result)] == ["polarity"]
 
 
 def test_negation_with_negative_polarity_is_fine() -> None:

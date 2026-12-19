@@ -40,12 +40,33 @@ def _expected_modality(evidence: str, factuality: str) -> tuple[str | None, bool
     return "permission", not strong  # weak when only "may" decided it
 
 
+def _negation_is_inner(assertion, entity_types: dict[str, str]) -> bool:
+    """True when a negation word in the evidence cannot show a polarity error.
+
+    The predicate Negated carries the negation itself, and an assertion that
+    links a Proposition (a clause) leaves the negation to that clause.
+    """
+    if assertion.predicate == "Negated":
+        return True
+    return any(
+        entity_types.get(argument.entity_id) == "Proposition"
+        for argument in assertion.arguments
+    )
+
+
 def check_text(result: SemanticParseResult) -> list[SemanticFinding]:
     """Cheap text checks of each assertion against its own evidence."""
     findings: list[SemanticFinding] = []
+    entity_types = {
+        entity.id: entity.entity_type for entity in result.extraction.entities
+    }
     for index, assertion in enumerate(result.extraction.assertions):
         evidence = " ".join(quote.text for quote in assertion.evidence)
-        if assertion.polarity == "positive" and _NEGATION_RE.search(evidence):
+        if (
+            assertion.polarity == "positive"
+            and _NEGATION_RE.search(evidence)
+            and not _negation_is_inner(assertion, entity_types)
+        ):
             findings.append(
                 SemanticFinding(
                     assertion_index=index,
