@@ -141,6 +141,7 @@ def by_category(keys: set, findings: dict, labels: dict) -> list[list]:
                 rate(found, len(flagged)),
                 len(gold),
                 rate(found, len(gold)),
+                rate(len(gold), len(keys)),
             ]
         )
     return rows
@@ -213,6 +214,7 @@ def report(results: dict, labels: dict, methods: list[str], subset: set | None) 
                         "precision (own code)",
                         "own-code cases",
                         "recall (own code)",
+                        "random rate (own code)",
                     ],
                     by_category(keys, runs[method][0], labels),
                 )
