@@ -2,7 +2,12 @@
 
 from types import SimpleNamespace
 
-from parser.semantic.semantic_check import check_embedding, check_nli, check_text
+from parser.semantic.semantic_check import (
+    _render,
+    check_embedding,
+    check_nli,
+    check_text,
+)
 
 
 def _result(
@@ -202,3 +207,39 @@ def test_check_meaning_unknown_method_raises():
 
     with pytest.raises(ValueError):
         check_meaning(_result("Nora sang"), "bogus")
+
+
+def _entity(id, mention=None, content=None, kind=None):
+    words = SimpleNamespace(text=mention) if mention else None
+    return SimpleNamespace(id=id, mention=words, content=content, kind=kind)
+
+
+def _assertion(arguments, relation="deliver", predicate="Evaluation"):
+    return SimpleNamespace(
+        relation=relation,
+        predicate=predicate,
+        arguments=[SimpleNamespace(entity_id=e, role=r) for e, r in arguments],
+    )
+
+
+def test_render_puts_the_agent_first() -> None:
+    entities = {"g": _entity("g", "Goods"), "s": _entity("s", "Supplier")}
+    assertion = _assertion([("g", "patient"), ("s", "agent")])
+    assert _render(assertion, entities) == "Supplier deliver Goods"
+
+
+def test_render_uses_the_content_of_an_entity_without_a_mention() -> None:
+    entities = {
+        "s": _entity("s", "Supplier"),
+        "p": _entity("p", content="the order is late"),
+    }
+    assertion = _assertion([("s", "agent"), ("p", "theme")], relation="report")
+    assert _render(assertion, entities) == "Supplier report the order is late"
+
+
+def test_render_falls_back_to_the_predicate_name() -> None:
+    entities = {"p": _entity("p", "Paris"), "s": _entity("s", "the shop")}
+    assertion = _assertion(
+        [("p", "object"), ("s", "place")], relation=None, predicate="LocatedIn"
+    )
+    assert _render(assertion, entities) == "Paris located in the shop"

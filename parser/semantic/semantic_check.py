@@ -101,15 +101,29 @@ def _default_encode(texts: list[str]):
     return _MODEL.encode(texts, normalize_embeddings=True)
 
 
+_SUBJECT_ROLES = ("agent", "actor", "experiencer")
+
+
+def _entity_words(entity) -> str | None:
+    """The words for an entity: its mention, else its content or its kind."""
+    if entity is None:
+        return None
+    if entity.mention:
+        return entity.mention.text
+    return entity.content or (entity.kind or "").replace("_", " ") or None
+
+
 def _render(assertion, entities) -> str:
-    """Write an assertion as a short phrase, e.g. 'supplier deliver goods'."""
+    """Write an assertion as a short phrase, e.g. 'supplier deliver goods'.
+
+    The agent, actor or experiencer comes first, then the relation, then the
+    other arguments in their order.
+    """
     name = assertion.relation or re.sub(r"(?<!^)(?=[A-Z])", " ", assertion.predicate)
-    mentions = []
-    for argument in assertion.arguments:
-        entity = entities.get(argument.entity_id)
-        if entity and entity.mention:
-            mentions.append(entity.mention.text)
-    return " ".join(mentions[:1] + [name.lower().replace("_", " ")] + mentions[1:])
+    arguments = sorted(assertion.arguments, key=lambda a: a.role not in _SUBJECT_ROLES)
+    words = [_entity_words(entities.get(a.entity_id)) for a in arguments]
+    words = [word for word in words if word]
+    return " ".join(words[:1] + [name.lower().replace("_", " ")] + words[1:])
 
 
 def check_embedding(
