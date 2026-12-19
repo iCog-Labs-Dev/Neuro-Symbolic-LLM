@@ -126,15 +126,22 @@ def overall(keys: set, findings: dict, labels: dict) -> list:
 def by_category(keys: set, findings: dict, labels: dict) -> list[list]:
     rows = []
     for category in sorted({f.category for fs in findings.values() for f in fs}):
+        own_codes = OWN_CODES.get(category, set())
         flagged = {
             k for k in keys if any(f.category == category for f in findings.get(k, []))
         }
+        gold = {k for k in keys if labels[k]["codes"] & own_codes}
         wrong = len({k for k in flagged if labels[k]["wrong"]})
-        own = len(
-            {k for k in flagged if labels[k]["codes"] & OWN_CODES.get(category, set())}
-        )
+        found = len(flagged & gold)
         rows.append(
-            [category, len(flagged), rate(wrong, len(flagged)), rate(own, len(flagged))]
+            [
+                category,
+                len(flagged),
+                rate(wrong, len(flagged)),
+                rate(found, len(flagged)),
+                len(gold),
+                rate(found, len(gold)),
+            ]
         )
     return rows
 
@@ -204,6 +211,8 @@ def report(results: dict, labels: dict, methods: list[str], subset: set | None) 
                         "flagged",
                         "precision (wrong)",
                         "precision (own code)",
+                        "own-code cases",
+                        "recall (own code)",
                     ],
                     by_category(keys, runs[method][0], labels),
                 )
