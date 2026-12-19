@@ -11,6 +11,7 @@ from scripts.evaluate_semantic_check import (
     load_results,
     load_subset,
     report,
+    run,
 )
 
 SOURCE = "The Supplier shall not deliver the Goods."
@@ -129,3 +130,8 @@ def test_report_rejects_labels_without_a_parse_result(tmp_path: Path) -> None:
     labels["doc-2", 0] = dict(labels["doc-1", 0])
     with pytest.raises(ValueError, match="no parse result"):
         report(results, labels, ["text"], None)
+
+
+def test_run_rejects_an_empty_results_file() -> None:
+    with pytest.raises(ValueError, match="no assertions"):
+        run("text", {})

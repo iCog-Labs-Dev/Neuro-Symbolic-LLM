@@ -93,6 +93,9 @@ def table(header: list[str], rows: list[list]) -> str:
 def run(method: str, results: dict[str, SemanticParseResult]):
     """Return findings per (document, assertion) and the timing numbers."""
     documents = list(results.values())
+    count = sum(len(r.extraction.assertions) for r in documents)
+    if not count:
+        raise ValueError("The results file has no assertions to check")
     started = time.perf_counter()
     check_meaning(documents[0], method)  # the first call also loads the model
     first = time.perf_counter() - started
@@ -103,7 +106,6 @@ def run(method: str, results: dict[str, SemanticParseResult]):
             key = result.document.document_id, finding.assertion_index
             findings.setdefault(key, []).append(finding)
     total = time.perf_counter() - started
-    count = sum(len(r.extraction.assertions) for r in documents)
     return findings, {
         "load_s": first,
         "ms_doc": 1000 * total / len(documents),
