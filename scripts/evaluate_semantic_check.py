@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import math
 import time
 from pathlib import Path
 
@@ -110,16 +111,31 @@ def run(method: str, results: dict[str, SemanticParseResult]):
     }
 
 
+def interval(part: int, whole: int) -> str:
+    """Rate with its 95% Wilson range, e.g. '64% (46%-79%)'."""
+    if not whole:
+        return "-"
+    z = 1.96
+    share = part / whole
+    scale = 1 + z * z / whole
+    centre = (share + z * z / (2 * whole)) / scale
+    spread = (
+        z * math.sqrt(share * (1 - share) / whole + z * z / (4 * whole * whole)) / scale
+    )
+    low, high = max(0.0, centre - spread), min(1.0, centre + spread)
+    return f"{share:.0%} ({low:.0%}-{high:.0%})"
+
+
 def overall(keys: set, findings: dict, labels: dict) -> list:
     flagged = {k for k in keys if k in findings}
     wrong = {k for k in keys if labels[k]["wrong"]}
     anyerr = {k for k in keys if labels[k]["any_error"]}
     return [
         len(flagged),
-        rate(len(flagged & wrong), len(flagged)),
-        rate(len(flagged & wrong), len(wrong)),
-        rate(len(flagged & anyerr), len(flagged)),
-        rate(len(flagged & anyerr), len(anyerr)),
+        interval(len(flagged & wrong), len(flagged)),
+        interval(len(flagged & wrong), len(wrong)),
+        interval(len(flagged & anyerr), len(flagged)),
+        interval(len(flagged & anyerr), len(anyerr)),
     ]
 
 
@@ -137,10 +153,10 @@ def by_category(keys: set, findings: dict, labels: dict) -> list[list]:
             [
                 category,
                 len(flagged),
-                rate(wrong, len(flagged)),
-                rate(found, len(flagged)),
+                interval(wrong, len(flagged)),
+                interval(found, len(flagged)),
                 len(gold),
-                rate(found, len(gold)),
+                interval(found, len(gold)),
                 rate(len(gold), len(keys)),
             ]
         )
@@ -153,7 +169,7 @@ def by_code(keys: set, findings_by_method: dict, labels: dict) -> list[list]:
         gold = {k for k in keys if code in labels[k]["codes"]}
         row = [code, len(gold)]
         for findings in findings_by_method.values():
-            row.append(rate(len({k for k in gold if k in findings}), len(gold)))
+            row.append(interval(len({k for k in gold if k in findings}), len(gold)))
         rows.append(row)
     return rows
 

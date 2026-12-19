@@ -99,8 +99,11 @@ def test_report_counts_a_correct_flag(tmp_path: Path) -> None:
     results = load_results(_write_results(tmp_path / "r.jsonl", "positive"))
     labels = load_labels(_write_labels(tmp_path / "labels.csv", wrong=True))
     text = report(results, labels, ["text"], None)
-    assert "| text | 1 | 100% | 100% | 100% | 100% |" in text
-    assert "| polarity | 1 | 100% | 100% |" in text
+    assert (
+        "| text | 1 | 100% (21%-100%) | 100% (21%-100%) | 100% (21%-100%) | 100% (21%-100%) |"
+        in text
+    )
+    assert "| polarity | 1 | 100% (21%-100%) | 100% (21%-100%) |" in text
     assert "hand-checked" not in text
 
 
@@ -108,7 +111,7 @@ def test_report_counts_a_missed_error(tmp_path: Path) -> None:
     results = load_results(_write_results(tmp_path / "r.jsonl", "negative"))
     labels = load_labels(_write_labels(tmp_path / "labels.csv", wrong=True))
     text = report(results, labels, ["text"], None)
-    assert "| text | 0 | - | 0% | - | 0% |" in text
+    assert "| text | 0 | - | 0% (0%-79%) | - | 0% (0%-79%) |" in text
 
 
 def test_report_adds_the_hand_checked_subset(tmp_path: Path) -> None:
