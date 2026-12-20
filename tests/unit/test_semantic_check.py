@@ -7,9 +7,9 @@ import pytest
 from parser.semantic.semantic_check import (
     SemanticChecker,
     SemanticCheckSettings,
-    _render,
+    _assertion_phrase,
     check_nli,
-    check_text,
+    check_rules,
 )
 
 
@@ -49,13 +49,13 @@ def _result(
 
 
 def test_negation_with_positive_polarity_is_flagged() -> None:
-    findings = check_text(_result("Nora did not open the gate", "positive"))
+    findings = check_rules(_result("Nora did not open the gate", "positive"))
     assert [(f.assertion_index, f.category) for f in findings] == [(0, "polarity")]
 
 
 def test_negated_predicate_is_not_a_polarity_error() -> None:
     result = _result("Nora did not open the gate", "positive", predicate="Negated")
-    assert check_text(result) == []
+    assert check_rules(result) == []
 
 
 def test_negation_inside_a_proposition_is_not_a_polarity_error() -> None:
@@ -65,7 +65,7 @@ def test_negation_inside_a_proposition_is_not_a_polarity_error() -> None:
         mention="a choice",
         entity_type="Proposition",
     )
-    assert check_text(result) == []
+    assert check_rules(result) == []
 
 
 def test_negation_inside_a_clause_is_not_a_polarity_error() -> None:
@@ -75,31 +75,31 @@ def test_negation_inside_a_clause_is_not_a_polarity_error() -> None:
         mention="A&E",
         entity_type="Clause",
     )
-    assert check_text(result) == []
+    assert check_rules(result) == []
 
 
 def test_negation_next_to_an_ordinary_entity_is_still_flagged() -> None:
     result = _result(
         "Nora did not open the gate", "positive", mention="gate", entity_type="Entity"
     )
-    assert [f.category for f in check_text(result)] == ["polarity"]
+    assert [f.category for f in check_rules(result)] == ["polarity"]
 
 
 def test_negation_with_negative_polarity_is_fine() -> None:
-    assert check_text(_result("Nora did not open the gate", "negative")) == []
+    assert check_rules(_result("Nora did not open the gate", "negative")) == []
 
 
 def test_no_negation_is_fine() -> None:
-    assert check_text(_result("Nora sang", "positive")) == []
+    assert check_rules(_result("Nora sang", "positive")) == []
 
 
 def test_contraction_is_flagged() -> None:
-    findings = check_text(_result("Nora didn't leave", "positive"))
+    findings = check_rules(_result("Nora didn't leave", "positive"))
     assert [f.category for f in findings] == ["polarity"]
 
 
 def test_obligation_word_with_modality_none_is_flagged() -> None:
-    findings = check_text(
+    findings = check_rules(
         _result("The Supplier shall deliver the Goods", modality="none")
     )
     assert [(f.assertion_index, f.category) for f in findings] == [(0, "modality")]
@@ -107,7 +107,7 @@ def test_obligation_word_with_modality_none_is_flagged() -> None:
 
 def test_obligation_word_with_modality_obligation_is_fine() -> None:
     assert (
-        check_text(
+        check_rules(
             _result("The Supplier shall deliver the Goods", modality="obligation")
         )
         == []
@@ -115,53 +115,53 @@ def test_obligation_word_with_modality_obligation_is_fine() -> None:
 
 
 def test_obligation_word_with_modality_permission_is_flagged() -> None:
-    findings = check_text(
+    findings = check_rules(
         _result("The Supplier shall deliver the Goods", modality="permission")
     )
     assert [(f.assertion_index, f.category) for f in findings] == [(0, "modality")]
 
 
 def test_permission_word_with_modality_none_is_flagged():
-    findings = check_text(_result("The Buyer is permitted to cancel"))
+    findings = check_rules(_result("The Buyer is permitted to cancel"))
     assert [(f.assertion_index, f.category) for f in findings] == [(0, "modality")]
 
 
 def test_permission_word_with_obligation_is_flagged():
-    assert check_text(_result("The Buyer is allowed to cancel", modality="obligation"))
+    assert check_rules(_result("The Buyer is allowed to cancel", modality="obligation"))
 
 
 def test_permission_word_with_permission_is_fine():
     assert (
-        check_text(_result("The Buyer is permitted to cancel", modality="permission"))
+        check_rules(_result("The Buyer is permitted to cancel", modality="permission"))
         == []
     )
 
 
 def test_may_asserted_with_none_is_flagged():
-    assert check_text(_result("The Buyer may cancel"))
+    assert check_rules(_result("The Buyer may cancel"))
 
 
 def test_may_speculative_is_skipped():
-    assert check_text(_result("It may rain", factuality="speculative")) == []
+    assert check_rules(_result("It may rain", factuality="speculative")) == []
 
 
 def test_can_is_never_permission():
-    assert check_text(_result("A bird can fly")) == []
+    assert check_rules(_result("A bird can fly")) == []
 
 
 def test_both_words_are_not_judged():
-    assert check_text(_result("The Buyer shall pay and may cancel")) == []
+    assert check_rules(_result("The Buyer shall pay and may cancel")) == []
 
 
 def test_may_finding_is_weak_but_permitted_is_not():
-    weak = check_text(_result("The Buyer may cancel"))
-    strong = check_text(_result("The Buyer is permitted to cancel"))
+    weak = check_rules(_result("The Buyer may cancel"))
+    strong = check_rules(_result("The Buyer is permitted to cancel"))
     assert weak[0].score == 0.5
     assert strong[0].score is None
 
 
 def test_may_in_a_date_is_not_permission():
-    assert check_text(_result("Game 1: Monday, May 28 @ 2:00PM")) == []
+    assert check_rules(_result("Game 1: Monday, May 28 @ 2:00PM")) == []
 
 
 def _fake_nli(pairs):
@@ -170,7 +170,7 @@ def _fake_nli(pairs):
 
 def test_nli_contradiction_is_flagged():
     findings = check_nli(_result("a dog barked", mention="cat"), _fake_nli)
-    assert [(f.assertion_index, f.category) for f in findings] == [(0, "unsupported")]
+    assert [(f.assertion_index, f.category) for f in findings] == [(0, "contradicted")]
 
 
 def test_nli_entailment_is_fine():
@@ -215,7 +215,7 @@ def _assertion(arguments, relation="deliver", predicate="Evaluation"):
 def test_render_puts_the_agent_first() -> None:
     entities = {"g": _entity("g", "Goods"), "s": _entity("s", "Supplier")}
     assertion = _assertion([("g", "patient"), ("s", "agent")])
-    assert _render(assertion, entities) == "Supplier deliver Goods"
+    assert _assertion_phrase(assertion, entities) == "Supplier deliver Goods"
 
 
 def test_render_uses_the_content_of_an_entity_without_a_mention() -> None:
@@ -224,7 +224,7 @@ def test_render_uses_the_content_of_an_entity_without_a_mention() -> None:
         "p": _entity("p", content="the order is late"),
     }
     assertion = _assertion([("s", "agent"), ("p", "theme")], relation="report")
-    assert _render(assertion, entities) == "Supplier report the order is late"
+    assert _assertion_phrase(assertion, entities) == "Supplier report the order is late"
 
 
 def test_render_falls_back_to_the_predicate_name() -> None:
@@ -232,7 +232,7 @@ def test_render_falls_back_to_the_predicate_name() -> None:
     assertion = _assertion(
         [("p", "object"), ("s", "place")], relation=None, predicate="LocatedIn"
     )
-    assert _render(assertion, entities) == "Paris located in the shop"
+    assert _assertion_phrase(assertion, entities) == "Paris located in the shop"
 
 
 def test_settings_read_a_combination() -> None:
@@ -250,7 +250,7 @@ def test_checker_combines_text_and_nli(monkeypatch) -> None:
     checker = SemanticChecker(SemanticCheckSettings(methods=("text", "nli")))
     monkeypatch.setattr(checker, "_predict", lambda pairs: [[0.9, 0.05, 0.05]])
     findings = checker.check(_result("He did not pay."))
-    assert {finding.category for finding in findings} == {"polarity", "unsupported"}
+    assert {finding.category for finding in findings} == {"polarity", "contradicted"}
 
 
 def test_ensure_available_names_the_missing_package(monkeypatch) -> None:

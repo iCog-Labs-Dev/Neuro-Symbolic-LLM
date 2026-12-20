@@ -19,7 +19,7 @@ from parser.semantic.semantic_check import check_meaning
 OWN_CODES = {
     "polarity": {"S01"},
     "modality": {"S02"},
-    "unsupported": {
+    "contradicted": {
         "A01",
         "A02",
         "A03",
@@ -102,7 +102,10 @@ def run(method: str, results: dict[str, SemanticParseResult]):
     findings: dict[tuple[str, int], list] = {}
     for result in documents:
         for finding in check_meaning(result, method):
-            key = result.document.document_id, finding.assertion_index
+            assertion_index = finding.assertion_index
+            if assertion_index is None:
+                continue
+            key = result.document.document_id, assertion_index
             findings.setdefault(key, []).append(finding)
     total = time.perf_counter() - started
     return findings, {

@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib.util
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from parser.semantic.schema import SemanticParseResult
 
@@ -24,8 +24,7 @@ class SemanticFinding:
     """One mismatch between an accepted assertion and its source text."""
 
     assertion_index: int | None  # None = about the whole document
-    category: str  # "unsupported", "argument_role", "predicate", "polarity",
-    # "modality", "entity_type", "missing_information"
+    category: Literal["polarity", "modality", "contradicted"]
     message: str  # one short sentence a model could act on
     score: float | None = None  # method confidence, if any
 
@@ -57,7 +56,7 @@ def _negation_is_inner(assertion, entity_types: dict[str, str]) -> bool:
     )
 
 
-def check_text(result: SemanticParseResult) -> list[SemanticFinding]:
+def check_rules(result: SemanticParseResult) -> list[SemanticFinding]:
     """Cheap text checks of each assertion against its own evidence."""
     findings: list[SemanticFinding] = []
     entity_types = {
@@ -97,21 +96,20 @@ def _entity_words(entity) -> str | None:
     """The words for an entity: its mention, else its content or its kind."""
     if entity is None:
         return None
-    if entity.mention:
-        return entity.mention.text
-    return entity.content or (entity.kind or "").replace("_", " ") or None
+    words: str | None = (
+        entity.mention.text
+        if entity.mention
+        else entity.content or (entity.kind or "").replace("_", " ")
+    )
+    return words or None
 
 
-def _render(assertion, entities) -> str:
-    """Write an assertion as a short phrase, e.g. 'supplier deliver goods'.
-
-    The agent, actor or experiencer comes first, then the relation, then the
-    other arguments in their order.
-    """
+def _assertion_phrase(assertion, entities) -> str:
+    """Write an assertion as a short phrase, e.g. 'supplier deliver goods'."""
     name = assertion.relation or re.sub(r"(?<!^)(?=[A-Z])", " ", assertion.predicate)
     arguments = sorted(assertion.arguments, key=lambda a: a.role not in _SUBJECT_ROLES)
-    words = [_entity_words(entities.get(a.entity_id)) for a in arguments]
-    words = [word for word in words if word]
+    found = [_entity_words(entities.get(a.entity_id)) for a in arguments]
+    words = [word for word in found if word]
     return " ".join(words[:1] + [name.lower().replace("_", " ")] + words[1:])
 
 
@@ -136,7 +134,7 @@ def check_nli(
     if not assertions:
         return []
     entities = {entity.id: entity for entity in result.extraction.entities}
-    rendered = [_render(a, entities) for a in assertions]
+    rendered = [_assertion_phrase(a, entities) for a in assertions]
     evidence = [" ".join(q.text for q in a.evidence) for a in assertions]
     scores = predict(list(zip(evidence, rendered, strict=True)))
     findings: list[SemanticFinding] = []
@@ -145,7 +143,7 @@ def check_nli(
             findings.append(
                 SemanticFinding(
                     assertion_index=index,
-                    category="unsupported",
+                    category="contradicted",
                     message=f'The evidence contradicts "{rendered[index]}".',
                     score=float(row[0]),
                 )
@@ -210,7 +208,7 @@ class SemanticChecker:
         findings: list[SemanticFinding] = []
         for method in self.settings.methods:
             if method == "text":
-                findings.extend(check_text(result))
+                findings.extend(check_rules(result))
             else:
                 findings.extend(check_nli(result, self._predict))
         return findings

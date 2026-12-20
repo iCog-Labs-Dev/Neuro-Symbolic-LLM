@@ -635,7 +635,7 @@ def test_export_result_counts_documents_with_findings(
         lambda self, result: [
             SemanticFinding(
                 assertion_index=0,
-                category="unsupported",
+                category="contradicted",
                 message="The evidence contradicts the assertion.",
             )
         ],
