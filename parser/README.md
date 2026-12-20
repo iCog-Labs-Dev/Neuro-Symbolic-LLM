@@ -81,10 +81,6 @@ The teacher can make these model calls for each document.
    object, correction is skipped. Export rejects and saves any document that
    still fails.
 
-With correction enabled, an optional semantic checker can trigger one extra
-call after validation. A valid replacement must reduce findings without
-reducing either the assertion count or the entity count.
-
 A valid result can still miss or misread a fact in the source.
 
 The student makes one call, with no routing and no correction.

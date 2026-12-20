@@ -27,7 +27,9 @@ from parser.semantic.catalog_student import validate_catalog_student_pair
 from parser.semantic.schema import SEMANTIC_CONTRACT_VERSION, SemanticParseResult
 from parser.semantic.semantic_parser import (
     ModelGenerationError,
+    ModelOutputTruncatedError,
     ReferenceSemanticParser,
+    SemanticParseError,
     SemanticParserConfig,
 )
 from symbolic_pipeline.document_export import export_semantic_documents
@@ -1349,6 +1351,71 @@ def test_checker_failure_keeps_completed_export_progress(tmp_path):
         "One.",
         "Two.",
     ]
+
+
+@pytest.mark.parametrize(
+    "failure", [RuntimeError, SemanticParseError, ModelOutputTruncatedError]
+)
+def test_checker_failure_stops_cli_export_and_allows_resume(
+    tmp_path, monkeypatch, capsys, failure
+):
+    source = tmp_path / "input.txt"
+    source.write_text("One.\nTwo.", encoding="utf-8")
+    output = tmp_path / "out.jsonl"
+    rejected = tmp_path / "rejected.jsonl"
+    checked = []
+
+    def checker(result):
+        checked.append(result.document.source_text)
+        if len(checked) == 2:
+            raise failure("checker unavailable")
+        return []
+
+    parser = _parser(semantic_checker=checker, semantic_checker_id="review-v1")
+    monkeypatch.setattr(
+        catalog_document_cli,
+        "build_reference_semantic_parser",
+        lambda *args, **kwargs: parser,
+    )
+    args = [
+        "--input",
+        str(source),
+        "--output",
+        str(output),
+        "--rejected-output",
+        str(rejected),
+    ]
+    assert catalog_document_cli.main(args) == 1
+    assert capsys.readouterr().err == "error: Semantic checker failed\n"
+    checkpoint = tmp_path / "out.jsonl.checkpoint.json"
+    state = json.loads(checkpoint.read_bytes())
+    assert (state["line_number"], state["accepted"], state["rejected"]) == (1, 1, 0)
+    assert not output.exists()
+    assert (tmp_path / "rejected.jsonl.partial").read_bytes() == b""
+
+    assert cli.main(["export-documents", *args, "--resume"]) == 0
+    assert checked == ["One.", "Two.", "Two."]
+    assert [r["document"]["source_text"] for r in _rows(output)] == ["One.", "Two."]
+    assert rejected.read_bytes() == b""
+
+
+def test_parse_cli_handles_only_checker_runtime_errors(monkeypatch, capsys):
+    def checker(result):
+        raise RuntimeError("checker unavailable")
+
+    parser = _parser(semantic_checker=checker)
+    monkeypatch.setattr(
+        cli, "build_reference_semantic_parser", lambda *args, **kwargs: parser
+    )
+    assert cli.main(["parse", "One."]) == 1
+    assert capsys.readouterr().err == "error: Semantic checker failed\n"
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("unrelated parser bug")
+
+    monkeypatch.setattr(parser, "parse", broken)
+    with pytest.raises(RuntimeError, match="unrelated parser bug"):
+        cli.main(["parse", "One."])
 
 
 def test_structural_rescue_round_trips_through_student_and_miner(tmp_path):

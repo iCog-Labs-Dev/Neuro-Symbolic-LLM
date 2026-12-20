@@ -146,6 +146,10 @@ class SemanticParseError(ValueError):
         self.annotations = correction.annotations if correction else (annotations or {})
 
 
+class SemanticCheckerError(RuntimeError):
+    """The external checker failed and parsing cannot continue."""
+
+
 class ModelGenerationError(RuntimeError):
     """Raised when a model backend cannot generate usable output."""
 
@@ -1234,11 +1238,12 @@ class ReferenceSemanticParser(_BaseSemanticParser):
 
         def findings(result: SemanticParseResult) -> Sequence[SemanticFinding]:
             # Isolate both the accepted fallback and the replacement from checker edits.
+            isolated = result.model_copy(deep=True)
             try:
-                return checker(result.model_copy(deep=True))
-            except (SemanticParseError, ModelOutputTruncatedError) as error:
-                # These exceptions would otherwise become per-document rejections.
-                raise RuntimeError("Semantic checker failed") from error
+                return checker(isolated)
+            except (SemanticParseError, RuntimeError) as error:
+                # A checker failure, including truncation, must stop the export.
+                raise SemanticCheckerError("Semantic checker failed") from error
 
         original = findings(accepted)
         if not original:

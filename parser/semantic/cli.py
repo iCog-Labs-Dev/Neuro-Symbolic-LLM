@@ -21,6 +21,7 @@ from parser.semantic.schema import SEMANTIC_CONTRACT_VERSION, SemanticParseResul
 from parser.semantic.semantic_parser import (
     DistilledSemanticParser,
     ModelGenerationError,
+    SemanticCheckerError,
     SemanticParseError,
 )
 
@@ -763,7 +764,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if arguments.command == "e2e":
             return _run_e2e(arguments)
         handlers[arguments.command](arguments)
-    except (ModelGenerationError, OSError, SemanticParseError, ValueError) as error:
+    except (
+        ModelGenerationError,
+        SemanticCheckerError,
+        OSError,
+        SemanticParseError,
+        ValueError,
+    ) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
     return 0

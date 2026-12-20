@@ -29,6 +29,7 @@ from parser.semantic.schema import (
 from parser.semantic.semantic_parser import (
     DistilledSemanticParser,
     ModelOutputTruncatedError,
+    SemanticCheckerError,
 )
 from tests.semantic_fixtures import target, write_checkpoint_metadata
 
@@ -1171,6 +1172,22 @@ def test_semantic_checker_failure_is_fatal(second):
     parser, backend = _teacher(json.dumps(_events()), semantic_checker=checker)
     with pytest.raises(ValueError, match="checker unavailable"):
         parser.parse("Mira left.")
+    assert len(backend.calls) == checker.call_count == 1 + int(second)
+
+
+@pytest.mark.parametrize(
+    "failure", [RuntimeError, SemanticParseError, ModelOutputTruncatedError]
+)
+@pytest.mark.parametrize("second", [False, True])
+def test_checker_failure_preserves_cause_at_either_check(failure, second):
+    error = failure("checker unavailable")
+    checker = MagicMock(side_effect=[[FakeFinding()], error] if second else [error])
+    parser, backend = _teacher(json.dumps(_events()), semantic_checker=checker)
+
+    with pytest.raises(SemanticCheckerError, match="Semantic checker failed") as caught:
+        parser.parse("Mira left.")
+
+    assert caught.value.__cause__ is error
     assert len(backend.calls) == checker.call_count == 1 + int(second)
 
 

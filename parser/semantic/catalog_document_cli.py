@@ -13,6 +13,7 @@ from parser.semantic.cli import add_document_export_arguments
 from parser.semantic.model_config import build_reference_semantic_parser
 from parser.semantic.semantic_parser import (
     ModelGenerationError,
+    SemanticCheckerError,
 )
 
 
@@ -67,7 +68,7 @@ def run_export(arguments: argparse.Namespace) -> int:
             resume=getattr(arguments, "resume", False),
             progress_every=getattr(arguments, "progress_every", 100),
         )
-    except (ModelGenerationError, OSError, ValueError) as error:
+    except (ModelGenerationError, SemanticCheckerError, OSError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
     print(f"Accepted: {result.accepted} -> {result.output_path}")
