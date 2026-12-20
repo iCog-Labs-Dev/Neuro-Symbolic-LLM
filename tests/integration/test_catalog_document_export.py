@@ -57,10 +57,17 @@ def _answer(*, prompt: str, model: str) -> str:
     return json.dumps(target(_source_text(prompt)))
 
 
-def _parser(generate=_answer, catalog=None, model_name="teacher-model", **config):
+def _parser(
+    generate=_answer,
+    catalog=None,
+    model_name="teacher-model",
+    semantic_checker=None,
+    **config,
+):
     config.setdefault("enable_routing", False)
     return ReferenceSemanticParser(
         backend=CallableBackend(generate, provider_name="test-provider"),
+        semantic_checker=semantic_checker,
         config=SemanticParserConfig(
             model_name=model_name,
             **config,
@@ -1293,3 +1300,27 @@ def test_internal_error_is_fatal_during_replay(tmp_path, monkeypatch):
         ]
         == 0
     )
+
+
+def test_checker_failure_keeps_completed_export_progress(tmp_path):
+    source = tmp_path / "input.txt"
+    source.write_text("One.\nTwo.", encoding="utf-8")
+    options = _outputs(tmp_path, "checked")
+    checked = []
+
+    def checker(result):
+        checked.append(result.document.source_text)
+        if len(checked) == 2:
+            raise ConnectionError("checker unavailable")
+        return []
+
+    parser = _parser(semantic_checker=checker)
+    with pytest.raises(ConnectionError, match="checker unavailable"):
+        export_catalog_documents(parser, input_path=source, **options)
+    result = export_catalog_documents(parser, input_path=source, resume=True, **options)
+    assert checked == ["One.", "Two.", "Two."]
+    assert result.accepted == 2 and result.rejected == 0
+    assert [r["document"]["source_text"] for r in _rows(result.output_path)] == [
+        "One.",
+        "Two.",
+    ]
