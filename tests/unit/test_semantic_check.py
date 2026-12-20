@@ -2,7 +2,10 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from parser.semantic.semantic_check import (
+    SemanticCheckSettings,
     _render,
     check_nli,
     check_text,
@@ -229,3 +232,14 @@ def test_render_falls_back_to_the_predicate_name() -> None:
         [("p", "object"), ("s", "place")], relation=None, predicate="LocatedIn"
     )
     assert _render(assertion, entities) == "Paris located in the shop"
+
+
+def test_settings_read_a_combination() -> None:
+    settings = SemanticCheckSettings.from_text("text+nli")
+    assert settings.methods == ("text", "nli")
+
+
+def test_settings_off_runs_nothing_and_a_typo_is_refused() -> None:
+    assert SemanticCheckSettings.from_text("off").methods == ()
+    with pytest.raises(ValueError, match="Unknown semantic check"):
+        SemanticCheckSettings.from_text("txt")

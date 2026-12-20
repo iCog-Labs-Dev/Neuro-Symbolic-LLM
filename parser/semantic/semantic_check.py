@@ -170,3 +170,31 @@ def check_meaning(
             f'The "{method}" check needs sentence-transformers: '
             'pip install -e ".[semantic-check]"'
         ) from error
+
+
+@dataclass(frozen=True)
+class SemanticCheckSettings:
+    """Which checks to run, and which model the nli check uses."""
+
+    methods: tuple[str, ...] = ()
+    nli_model: str = "cross-encoder/nli-deberta-v3-xsmall"
+
+    def __post_init__(self) -> None:
+        for method in self.methods:
+            if method not in ("text", "nli"):
+                raise ValueError(
+                    f"Unknown semantic check {method!r}; use text, nli or off"
+                )
+
+    @classmethod
+    def from_text(
+        cls, text: str, nli_model: str | None = None
+    ) -> SemanticCheckSettings:
+        """Read 'off', 'text', 'nli' or a combination such as 'text+nli'."""
+        names = tuple(part.strip() for part in text.split("+") if part.strip())
+        if names == ("off",) or not names:
+            names = ()
+        settings = cls(methods=names)
+        if nli_model:
+            settings = cls(methods=names, nli_model=nli_model)
+        return settings
