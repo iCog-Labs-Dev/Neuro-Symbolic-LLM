@@ -32,7 +32,7 @@ _IDENTIFIER = re.compile(r"^[^\s]+$")
 
 @dataclass(frozen=True, slots=True)
 class ExportResult:
-    """Counts and paths for one completed document export."""
+    """Counts and paths for one export. Historical rescue totals can be unknown."""
 
     accepted: int
     rejected: int
@@ -40,6 +40,7 @@ class ExportResult:
     rejected_path: Path
     student_pairs_path: Path | None = None
     metadata_path: Path | None = None
+    rescued: int | None = None
 
 
 def _source_fields(raw_line: str) -> tuple[str, str, str]:
@@ -339,6 +340,7 @@ def export_catalog_documents(
         "identity": identity,
         "line_number": 0,
         "accepted": 0,
+        "rescued": 0,
         "rejected": 0,
         "complete": False,
         "files": {},
@@ -362,6 +364,15 @@ def export_catalog_documents(
             raise ValueError("Export checkpoint has invalid counters")
         if state["accepted"] + state["rejected"] != state["line_number"]:
             raise ValueError("Export checkpoint has inconsistent counters")
+        # A missing counter stays unknown if older accepted rows lack provenance.
+        if "rescued" not in state and not state["accepted"]:
+            state["rescued"] = 0
+        if "rescued" in state and (
+            not isinstance(state["rescued"], int)
+            or isinstance(state["rescued"], bool)
+            or not 0 <= state["rescued"] <= state["accepted"]
+        ):
+            raise ValueError("Export checkpoint has an invalid rescued count")
         for name, partial in partials.items():
             path = partial if partial.exists() else outputs[name]
             if not partial.exists() and not state["complete"]:
@@ -379,7 +390,12 @@ def export_catalog_documents(
                 raise ValueError(f"Completed export artifact differs: {path}")
             if (
                 path.stat().st_size < record["size"]
-                or _file_digest(path, record["size"]) != record["sha256"]
+                or _file_digest(
+                    path,
+                    record["size"],
+                    documents=state if name == "documents" else None,
+                )
+                != record["sha256"]
             ):
                 raise ValueError(f"Export checkpoint artifact differs: {path}")
             if outputs[name].exists() and partial.exists():
@@ -482,6 +498,11 @@ def export_catalog_documents(
                             for name, payload in payloads.items():
                                 write(name, payload)
                             state["accepted"] += 1
+                            if "rescued" in state and any(
+                                repair.kind == "model_correction"
+                                for repair in result.provenance.repairs
+                            ):
+                                state["rescued"] += 1
                         state["line_number"] = number
                         mark()
                         if number % progress_every == 0:
@@ -509,19 +530,42 @@ def export_catalog_documents(
         rejected,
         outputs.get("pairs"),
         outputs["metadata"],
+        rescued=state.get("rescued"),
     )
 
 
-def _file_digest(path: Path, limit: int | None = None) -> str:
+def _file_digest(
+    path: Path, limit: int | None = None, *, documents: dict[str, Any] | None = None
+) -> str:
+    """Verify accepted and rescued totals during the existing prefix hash pass."""
     digest = sha256()
+    accepted = rescued = 0
     with path.open("rb") as file:
         remaining = path.stat().st_size if limit is None else limit
         while remaining:
-            chunk = file.read(min(remaining, 1024 * 1024))
+            if documents is None:
+                chunk = file.read(min(remaining, 1024 * 1024))
+            else:
+                chunk = file.readline(remaining)
+                if not chunk.endswith(b"\n"):
+                    raise ValueError("Export checkpoint ends inside a document")
+                try:
+                    repairs = json.loads(chunk)["provenance"]["repairs"]
+                    rescued += any(
+                        note["kind"] == "model_correction" for note in repairs
+                    )
+                except (ValueError, KeyError, TypeError) as error:
+                    raise ValueError("Invalid export checkpoint document") from error
+                accepted += 1
             if not chunk:
                 raise ValueError(f"Incomplete artifact: {path}")
             digest.update(chunk)
             remaining -= len(chunk)
+    if documents is not None and (
+        accepted != documents["accepted"]
+        or rescued != documents.get("rescued", rescued)
+    ):
+        raise ValueError("Export checkpoint counters disagree with accepted documents")
     return digest.hexdigest()
 
 

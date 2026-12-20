@@ -494,6 +494,8 @@ class SemanticRepair(SemanticSchemaModel):
         "unresolved_pronoun",
         "rule_duplicate",
         "quote_case",
+        "content_dropped",
+        "model_correction",
     ]
     detail: str = Field(pattern=_NOT_BLANK)
 

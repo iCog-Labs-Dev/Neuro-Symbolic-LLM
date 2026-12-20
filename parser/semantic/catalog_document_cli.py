@@ -72,6 +72,12 @@ def run_export(arguments: argparse.Namespace) -> int:
         return 1
     print(f"Accepted: {result.accepted} -> {result.output_path}")
     print(f"Rejected: {result.rejected} -> {result.rejected_path}")
+    rescued = (
+        result.rescued
+        if result.rescued is not None
+        else "unavailable (historical checkpoint)"
+    )
+    print(f"Rescued by correction: {rescued}")
     if result.student_pairs_path is not None:
         print(f"Student pairs: {result.accepted} -> {result.student_pairs_path}")
     print(f"Source metadata: {result.metadata_path}")

@@ -294,7 +294,7 @@ def test_truncated_correction_rejects_only_that_document(tmp_path):
 
 @pytest.mark.parametrize("command", ["export-documents", "build-dataset", None])
 def test_export_commands_use_the_requested_correction_budget(
-    command, tmp_path, monkeypatch
+    command, tmp_path, monkeypatch, capsys
 ):
     source = tmp_path / "source.jsonl"
     annotations = {"source_dataset": "pilot", "source_domain": "news"}
@@ -317,6 +317,7 @@ def test_export_commands_use_the_requested_correction_budget(
         ["--input", str(source), "--output", str(output), "--max-corrections", "2"]
     )
     assert main(args) == 0
+    assert "Rescued by correction: 1" in capsys.readouterr().out
     assert len(calls) == 3
     assert all("## VALIDATION CORRECTION" in prompt for prompt in calls[1:])
     document = json.loads(output.read_text())["document"]
@@ -739,6 +740,7 @@ def test_replay_cli_preserves_source_identity_and_uses_normal_writers(
     tmp_path,
     monkeypatch,
     command,
+    capsys,
 ):
     source = tmp_path / "source.jsonl"
     text = "Mira left."
@@ -783,6 +785,7 @@ def test_replay_cli_preserves_source_identity_and_uses_normal_writers(
     )
     main = cli.main if command else catalog_document_cli.main
     assert main(args) == 0
+    assert "Rescued by correction: 1" in capsys.readouterr().out
     (prompt,) = calls
     assert (
         "## VALIDATION CORRECTION" in prompt
@@ -849,6 +852,10 @@ def test_repeated_replay_continues_from_last_decoded_candidate(tmp_path):
         teacher, retry_rejected=second.rejected_path, **_outputs(tmp_path, "last")
     )
     assert last.accepted == 1 and last.rejected == 0 and len(calls) == 6
+    assert first.rescued == second.rescued == 0 and last.rescued == 1
+    assert _rows(last.output_path)[0]["provenance"]["repairs"] == [
+        {"kind": "model_correction", "detail": "accepted after 5 corrections"}
+    ]
     for prompt, state in [(calls[3], original), (calls[4], saved), (calls[5], saved)]:
         details = prompt.split("## VALIDATION CORRECTION")[1]
         errors, previous = details.split("Validation errors:\n")[1].split(
@@ -1223,6 +1230,12 @@ def test_truncated_corrections_resume_from_last_decoded_response(
     assert run("--retry-rejected", replay, "final") == 0
     (recovered,) = _rows(tmp_path / "final.jsonl")
     assert recovered["document"] == saved["document"]
+    assert recovered["provenance"]["repairs"] == [
+        {
+            "kind": "model_correction",
+            "detail": f"accepted after {updated['attempts']} corrections",
+        }
+    ]
     assert _rows(tmp_path / "final.rejected.jsonl") == []
     assert len(calls) == saved["attempts"] + 3
     assert calls[-1] == calls[-2] == calls[-4]
@@ -1324,3 +1337,152 @@ def test_checker_failure_keeps_completed_export_progress(tmp_path):
         "One.",
         "Two.",
     ]
+
+
+def test_structural_rescue_round_trips_through_student_and_miner(tmp_path):
+    source = tmp_path / "source.txt"
+    source.write_text("One.\nTwo.\nThree.", encoding="utf-8")
+    catalog, bundle = load_catalog_bundle()
+    generate, calls = _scripted_responses(
+        {"assertions": [{}, {}]}, target("One."), target("Two."), {}, {}
+    )
+    result = export_catalog_documents(
+        _parser(generate, catalog=catalog),
+        input_path=source,
+        include_metta=True,
+        student_pairs_path=tmp_path / "pairs.jsonl",
+        **_outputs(tmp_path, "results"),
+    )
+    assert (result.accepted, result.rejected, result.rescued) == (2, 1, 1)
+    assert len(calls) == 5
+    first, second = _rows(result.output_path)
+    assert not second["provenance"]["repairs"]
+    _, _, rebuilt = validate_catalog_student_pair(
+        _rows(result.student_pairs_path)[0], catalog=catalog
+    )
+    assert rebuilt == SemanticParseResult.model_validate(first)
+    assert [item.kind for item in rebuilt.provenance.repairs] == [
+        "content_dropped",
+        "model_correction",
+    ]
+    assert _rows(result.metadata_path)[0]["metta"] == ["(Event e1)"]
+    converted = export_semantic_documents(
+        result.output_path,
+        tmp_path / "miner.jsonl",
+        tmp_path / "miner.rejected.jsonl",
+        bundle=bundle,
+    )
+    assert converted.accepted == 2 and converted.rejected == 0
+    document = SemanticDocument.model_validate(_rows(tmp_path / "miner.jsonl")[0])
+    assert document.document_id == rebuilt.document.document_id
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_resume_counts_only_completed_structural_rescues(tmp_path, replay):
+    texts = ["One.", "Two."]
+    options = _outputs(tmp_path, "run")
+    if replay:
+        options["retry_rejected"] = _failed_export(tmp_path, *texts)
+    else:
+        options["input_path"] = tmp_path / "source.txt"
+        options["input_path"].write_text("\n".join(texts), encoding="utf-8")
+    generate, calls = _scripted_responses(
+        *([] if replay else [{}]),
+        target("One."),
+        ConnectionError("offline"),
+        target("Two."),
+    )
+    parser = _parser(generate)
+    with pytest.raises(ModelGenerationError):
+        export_catalog_documents(parser, **options)
+    checkpoint = tmp_path / "run.jsonl.checkpoint.json"
+    state = json.loads(checkpoint.read_bytes())
+    assert state["rescued"] == state["accepted"] == 1
+    for invalid in (-1, 2, True, 1.0, None, "1", 0):
+        checkpoint.write_text(
+            json.dumps(dict(state, rescued=invalid)), encoding="utf-8"
+        )
+        with pytest.raises(ValueError, match="checkpoint"):
+            export_catalog_documents(parser, **options, resume=True)
+    checkpoint.write_text(json.dumps(state), encoding="utf-8")
+    result = export_catalog_documents(parser, **options, resume=True)
+    assert result.accepted == 2 and result.rescued == (2 if replay else 1)
+    assert len(calls) == (3 if replay else 4)
+    assert len(_rows(result.output_path)) == 2
+
+
+@pytest.mark.parametrize("accepted", [0, 1])
+def test_legacy_rescued_total_is_unknown_with_prior_acceptances(
+    tmp_path, accepted, capsys, monkeypatch
+):
+    source = tmp_path / "source.txt"
+    source.write_text("One.\nTwo." if accepted else "Two.", encoding="utf-8")
+    generate, _ = _scripted_responses(
+        *([target("One.")] if accepted else []),
+        ConnectionError("offline"),
+        {},
+        target("Two."),
+    )
+    monkeypatch.setattr(
+        model_config, "create_backend", lambda profile: CallableBackend(generate)
+    )
+    args = ["--input", str(source), "--output", str(tmp_path / "out.jsonl")]
+    assert catalog_document_cli.main(args) == 1
+    checkpoint = tmp_path / "out.jsonl.checkpoint.json"
+    state = json.loads(checkpoint.read_bytes())
+    del state["rescued"]
+    checkpoint.write_text(json.dumps(state), encoding="utf-8")
+    assert catalog_document_cli.main([*args, "--resume"]) == 0
+    label = "unavailable (historical checkpoint)" if accepted else "1"
+    assert f"Rescued by correction: {label}" in capsys.readouterr().out
+
+
+def test_completed_rescue_count_survives_interrupted_finalization(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "source.txt"
+    source.write_text("One.", encoding="utf-8")
+    generate, calls = _scripted_responses({}, target("One."))
+    parser = _parser(generate)
+    options = _outputs(tmp_path, "run")
+    rename = Path.rename
+
+    def interrupt(path, destination):
+        if destination == options["rejected_path"]:
+            raise OSError("rename interrupted")
+        return rename(path, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", interrupt)
+        with pytest.raises(OSError, match="rename interrupted"):
+            export_catalog_documents(parser, input_path=source, **options)
+    assert options["output_path"].exists()
+    result = export_catalog_documents(parser, input_path=source, resume=True, **options)
+    assert result.rescued == result.accepted == len(_rows(result.output_path)) == 1
+    assert len(calls) == 2
+
+
+def test_semantic_only_improvement_is_not_a_structural_rescue(tmp_path):
+    from types import SimpleNamespace
+
+    source = tmp_path / "source.txt"
+    source.write_text("One.", encoding="utf-8")
+    improved = target("One.")
+    improved["assertions"][0]["confidence"] = 0.8
+    generate, calls = _scripted_responses(target("One."), improved)
+    finding = SimpleNamespace(
+        assertion_index=0, category="confidence", message="Review confidence"
+    )
+
+    def checker(result):
+        return [finding] if result.extraction.assertions[0].confidence > 0.8 else []
+
+    result = export_catalog_documents(
+        _parser(generate, semantic_checker=checker),
+        input_path=source,
+        **_outputs(tmp_path, "run"),
+    )
+    assert result.accepted == 1 and result.rescued == 0 and len(calls) == 2
+    (row,) = _rows(result.output_path)
+    assert row["extraction"]["assertions"][0]["confidence"] == 0.8
+    assert row["provenance"]["repairs"] == []

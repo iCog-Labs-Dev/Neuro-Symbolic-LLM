@@ -101,6 +101,30 @@ class CorrectionState(BaseModel):
         return self
 
 
+def _content_dropped(
+    state: CorrectionState, payload: dict[str, Any]
+) -> SemanticRepair | None:
+    """Flag fewer raw assertions or entities before repairs, ignoring rules and swaps."""
+    counts = (
+        (
+            "assertions",
+            state.original_assertion_count,
+            _output_count(payload, "assertions"),
+        ),
+        ("entities", state.original_entity_count, _output_count(payload, "entities")),
+    )
+    if not any(
+        before is not None and after is not None and after < before
+        for _, before, after in counts
+    ):
+        return None
+    detail = ", ".join(
+        f"{name} {before if before is not None else 'unknown'} -> {after if after is not None else 'unknown'}"
+        for name, before, after in counts
+    )
+    return SemanticRepair(kind="content_dropped", detail=detail)
+
+
 class SemanticParseError(ValueError):
     """A parse failure. Saved state takes precedence over attempts, document and annotations."""
 
@@ -1338,9 +1362,22 @@ class ReferenceSemanticParser(_BaseSemanticParser):
                 prompt_version=state.prompt_version,
             )
             if isinstance(outcome, SemanticParseResult):
-                return self._semantic_correction(
+                selected = self._semantic_correction(
                     outcome, run_discourse=state.run_discourse, aliases=aliases
                 )
+                repairs = selected.provenance.repairs
+                loss = _content_dropped(state, payload)
+                if loss is not None:
+                    repairs.append(loss)
+                corrections = attempts - 1
+                unit = "correction" if corrections == 1 else "corrections"
+                repairs.append(
+                    SemanticRepair(
+                        kind="model_correction",
+                        detail=f"accepted after {corrections} {unit}",
+                    )
+                )
+                return selected
             state = state.model_copy(
                 update={
                     "attempts": attempts,

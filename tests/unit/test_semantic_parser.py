@@ -202,6 +202,17 @@ def test_teacher_stops_at_first_valid_candidate(budget, corrections):
     result = parser.parse(source)
     assert result.extraction.assertions[0].predicate == "Event"
     assert len(backend.calls) == 1 + corrections
+    notes = result.provenance.repairs
+    if corrections:
+        unit = "correction" if corrections == 1 else "corrections"
+        assert [r.model_dump() for r in notes] == [
+            {
+                "kind": "model_correction",
+                "detail": f"accepted after {corrections} {unit}",
+            }
+        ]
+    else:
+        assert not notes
     assert sum("## VALIDATION CORRECTION" in p for p, _ in backend.calls) == corrections
 
 
@@ -548,6 +559,7 @@ def test_corrected_candidate_uses_original_aliases_and_automatic_repairs():
     assert [r.kind for r in result.provenance.repairs] == [
         "quote_case",
         "predicate_contract",
+        "model_correction",
     ]
 
 
@@ -1190,3 +1202,65 @@ def test_structural_recovery_allows_one_separate_semantic_call(replay):
     assert calls[-2].kwargs["schema"] == calls[-1].kwargs["schema"]
     assert result.extraction.assertions[0].confidence == 0.8
     backend.generate.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "assertions,entities,loss",
+    [
+        (2, 1, "assertions 2 -> 1, entities 1 -> 1"),
+        (1, 2, "assertions 1 -> 1, entities 2 -> 1"),
+        (2, 2, "assertions 2 -> 1, entities 2 -> 1"),
+        (None, 2, "assertions unknown -> 1, entities 2 -> 1"),
+        (None, 1, None),
+        (1, 1, None),
+    ],
+)
+def test_structural_loss_uses_original_raw_counts(assertions, entities, loss):
+    first = {
+        "assertions": [{}] * assertions if assertions else "bad",
+        "entities": [{}] * entities,
+    }
+    parser, backend = _teacher(
+        [json.dumps(first), "{}", json.dumps(_events())], max_corrections=2
+    )
+    result = parser.parse("Mira left.")
+    expected = [{"kind": "model_correction", "detail": "accepted after 2 corrections"}]
+    if loss:
+        expected.insert(0, {"kind": "content_dropped", "detail": loss})
+    assert [note.model_dump() for note in result.provenance.repairs] == expected
+    assert len(backend.calls) == 3
+
+
+def test_correction_deduplication_is_not_model_content_loss():
+    text = "If Mira is red, Mira is nice."
+    corrected = _specific_rule_payload(text, duplicate_antecedent=True)
+    invalid = {**corrected, "unexpected_field": True}
+    parser, _ = _teacher([json.dumps(invalid), json.dumps(corrected)])
+    result = parser.parse(text)
+    assert result.extraction.assertions == []
+    assert [note.kind for note in result.provenance.repairs] == [
+        "rule_duplicate",
+        "model_correction",
+    ]
+
+
+@pytest.mark.parametrize("choose", [True, False])
+def test_structural_notes_survive_semantic_selection_and_replay(choose):
+    original = _events(2, 2, confidence=8)
+    parser, _ = _teacher(json.dumps(original), max_corrections=0)
+    with pytest.raises(SemanticParseError) as failure:
+        parser.parse("Mira left.")
+    checker = MagicMock(
+        side_effect=[[FakeFinding()], [] if choose else [FakeFinding()]]
+    )
+    parser, backend = _teacher(
+        [json.dumps(_events()), json.dumps(_events(confidence=0.8))],
+        semantic_checker=checker,
+    )
+    result = parser.retry_rejected(failure.value.correction)
+    assert result.extraction.assertions[0].confidence == (0.8 if choose else 0.95)
+    assert len(backend.calls) == checker.call_count == 2
+    assert [note.model_dump() for note in result.provenance.repairs] == [
+        {"kind": "content_dropped", "detail": "assertions 2 -> 1, entities 2 -> 1"},
+        {"kind": "model_correction", "detail": "accepted after 1 correction"},
+    ]
