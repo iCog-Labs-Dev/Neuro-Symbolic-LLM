@@ -226,10 +226,9 @@ python -m parser.semantic export-documents --input data/source.jsonl --output da
 | --- | --- | --- |
 | `off` (default) | Nothing; the export is unchanged | none |
 | `text` | Negation vs polarity, shall/must vs modality, permitted/allowed/may vs modality | none |
-| `embedding` | Assertions far from their evidence (all-MiniLM-L6-v2) | `semantic-check` |
 | `nli` | Assertions the evidence contradicts (nli-deberta-v3-xsmall) | `semantic-check` |
 
-`embedding` and `nli` need `pip install -e ".[semantic-check]"`. Each finding
+`nli` needs `pip install -e ".[semantic-check]"`. Each finding
 has `assertion_index`, `category`, `message` and `score`. In Python:
 `check_meaning(result, "text")` from `parser.semantic.semantic_check`.
 
@@ -238,7 +237,7 @@ method, per finding category and per label code):
 
 ```bash
 python -m scripts.evaluate_semantic_check --results results.jsonl \
-    --annotations annotations.csv --methods text embedding nli --output report.md
+    --annotations annotations.csv --methods text nli --output report.md
 ```
 
 Add `--hand-checked subset.csv` (columns `document_id`, `assertion_id`) to

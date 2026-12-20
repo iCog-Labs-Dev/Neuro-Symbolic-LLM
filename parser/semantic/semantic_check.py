@@ -88,19 +88,6 @@ def check_text(result: SemanticParseResult) -> list[SemanticFinding]:
     return findings
 
 
-_MODEL = None
-
-
-def _default_encode(texts: list[str]):
-    """Encode texts with a small CPU model (loaded once, on first use)."""
-    global _MODEL
-    if _MODEL is None:
-        from sentence_transformers import SentenceTransformer
-
-        _MODEL = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
-    return _MODEL.encode(texts, normalize_embeddings=True)
-
-
 _SUBJECT_ROLES = ("agent", "actor", "experiencer")
 
 
@@ -124,33 +111,6 @@ def _render(assertion, entities) -> str:
     words = [_entity_words(entities.get(a.entity_id)) for a in arguments]
     words = [word for word in words if word]
     return " ".join(words[:1] + [name.lower().replace("_", " ")] + words[1:])
-
-
-def check_embedding(
-    result: SemanticParseResult, encode=_default_encode, threshold: float = 0.3
-) -> list[SemanticFinding]:
-    """Flag assertions whose meaning is far from their evidence."""
-    assertions = result.extraction.assertions
-    if not assertions:
-        return []
-    entities = {entity.id: entity for entity in result.extraction.entities}
-    rendered = [_render(a, entities) for a in assertions]
-    evidence = [" ".join(q.text for q in a.evidence) for a in assertions]
-    vectors = encode(rendered + evidence)
-    findings: list[SemanticFinding] = []
-    for index in range(len(assertions)):
-        left, right = vectors[index], vectors[len(assertions) + index]
-        similarity = float(sum(x * y for x, y in zip(left, right, strict=True)))
-        if similarity < threshold:
-            findings.append(
-                SemanticFinding(
-                    assertion_index=index,
-                    category="unsupported",
-                    message=f'"{rendered[index]}" is far from the evidence.',
-                    score=similarity,
-                )
-            )
-    return findings
 
 
 _NLI = None
@@ -191,7 +151,7 @@ def check_nli(
     return findings
 
 
-METHODS = ("off", "text", "embedding", "nli")
+METHODS = ("off", "text", "nli")
 
 
 def check_meaning(
@@ -200,7 +160,7 @@ def check_meaning(
     """Return findings for assertions that do not match the text."""
     if method == "off":
         return []
-    checks = {"text": check_text, "embedding": check_embedding, "nli": check_nli}
+    checks = {"text": check_text, "nli": check_nli}
     if method not in checks:
         raise ValueError(f"Unknown semantic check {method!r}; use one of {METHODS}")
     try:

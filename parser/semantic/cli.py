@@ -79,7 +79,7 @@ def add_document_export_arguments(arguments: argparse.ArgumentParser) -> None:
     )
     arguments.add_argument(
         "--semantic-check",
-        choices=("off", "text", "embedding", "nli"),
+        choices=("off", "text", "nli"),
         default="off",
         help="check accepted assertions against their evidence and write "
         "findings to the metadata sidecar (default: off)",

@@ -4,7 +4,6 @@ from types import SimpleNamespace
 
 from parser.semantic.semantic_check import (
     _render,
-    check_embedding,
     check_nli,
     check_text,
 )
@@ -159,19 +158,6 @@ def test_may_finding_is_weak_but_permitted_is_not():
 
 def test_may_in_a_date_is_not_permission():
     assert check_text(_result("Game 1: Monday, May 28 @ 2:00PM")) == []
-
-
-def _fake_encode(texts):
-    return [[1.0, 0.0] if "cat" in t else [0.0, 1.0] for t in texts]
-
-
-def test_embedding_far_from_evidence_is_flagged():
-    findings = check_embedding(_result("a dog barked", mention="cat"), _fake_encode)
-    assert [(f.assertion_index, f.category) for f in findings] == [(0, "unsupported")]
-
-
-def test_embedding_close_to_evidence_is_fine():
-    assert check_embedding(_result("the cat sat", mention="cat"), _fake_encode) == []
 
 
 def _fake_nli(pairs):

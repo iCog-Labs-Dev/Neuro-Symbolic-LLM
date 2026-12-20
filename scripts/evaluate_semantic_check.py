@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from parser.semantic.schema import SemanticParseResult
-from parser.semantic.semantic_check import check_embedding, check_meaning
+from parser.semantic.semantic_check import check_meaning
 
 # Label codes that each finding category is meant to catch.
 OWN_CODES = {
@@ -46,7 +46,6 @@ CODES = [
     "S03",
     "S04",
 ]
-THRESHOLDS = (0.4, 0.5, 0.6, 0.7, 0.8, 0.9)
 
 
 def load_results(path: Path) -> dict[str, SemanticParseResult]:
@@ -176,19 +175,6 @@ def by_code(keys: set, findings_by_method: dict, labels: dict) -> list[list]:
     return rows
 
 
-def sweep(results: dict, keys: set, labels: dict) -> list[list]:
-    """Embedding scores are kept for every assertion so thresholds can be compared."""
-    scores = {}
-    for result in results.values():
-        for finding in check_embedding(result, threshold=2.0):
-            scores[result.document.document_id, finding.assertion_index] = finding.score
-    rows = []
-    for threshold in THRESHOLDS:
-        findings = {k: [1] for k, score in scores.items() if score < threshold}
-        rows.append([threshold, *overall(keys, findings, labels)])
-    return rows
-
-
 def report(results: dict, labels: dict, methods: list[str], subset: set | None) -> str:
     all_keys = set(labels)
     missing = all_keys - {
@@ -246,17 +232,6 @@ def report(results: dict, labels: dict, methods: list[str], subset: set | None) 
                 by_code(keys, {m: runs[m][0] for m in methods}, labels),
             )
         )
-        if "embedding" in methods:
-            sections.append("\n### embedding: score below threshold is flagged\n")
-            header = [
-                "threshold",
-                "flagged",
-                "precision (wrong)",
-                "recall (wrong)",
-                "precision (any)",
-                "recall (any)",
-            ]
-            sections.append(table(header, sweep(results, keys, labels)))
     timing = [
         [
             m,
@@ -292,8 +267,8 @@ def main() -> None:
     parser.add_argument(
         "--methods",
         nargs="+",
-        default=["text", "embedding", "nli"],
-        choices=["text", "embedding", "nli"],
+        default=["text", "nli"],
+        choices=["text", "nli"],
     )
     parser.add_argument("--output", type=Path, help="write the report here as Markdown")
     arguments = parser.parse_args()
