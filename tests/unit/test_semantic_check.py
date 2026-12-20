@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from parser.semantic.semantic_check import (
+    SemanticChecker,
     SemanticCheckSettings,
     _render,
     check_nli,
@@ -243,3 +244,17 @@ def test_settings_off_runs_nothing_and_a_typo_is_refused() -> None:
     assert SemanticCheckSettings.from_text("off").methods == ()
     with pytest.raises(ValueError, match="Unknown semantic check"):
         SemanticCheckSettings.from_text("txt")
+
+
+def test_checker_combines_text_and_nli(monkeypatch) -> None:
+    checker = SemanticChecker(SemanticCheckSettings(methods=("text", "nli")))
+    monkeypatch.setattr(checker, "_predict", lambda pairs: [[0.9, 0.05, 0.05]])
+    findings = checker.check(_result("He did not pay."))
+    assert {finding.category for finding in findings} == {"polarity", "unsupported"}
+
+
+def test_ensure_available_names_the_missing_package(monkeypatch) -> None:
+    monkeypatch.setattr("importlib.util.find_spec", lambda name: None)
+    with pytest.raises(ValueError, match="pip install"):
+        SemanticChecker(SemanticCheckSettings(methods=("nli",))).ensure_available()
+    SemanticChecker(SemanticCheckSettings(methods=("text",))).ensure_available()

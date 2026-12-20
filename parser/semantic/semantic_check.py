@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -155,24 +156,6 @@ def check_nli(
 METHODS = ("off", "text", "nli")
 
 
-def check_meaning(
-    result: SemanticParseResult, method: str = "text"
-) -> list[SemanticFinding]:
-    """Return findings for assertions that do not match the text."""
-    if method == "off":
-        return []
-    checks = {"text": check_text, "nli": check_nli}
-    if method not in checks:
-        raise ValueError(f"Unknown semantic check {method!r}; use one of {METHODS}")
-    try:
-        return checks[method](result)
-    except ImportError as error:
-        raise ValueError(
-            f'The "{method}" check needs sentence-transformers: '
-            'pip install -e ".[semantic-check]"'
-        ) from error
-
-
 @dataclass(frozen=True)
 class SemanticCheckSettings:
     """Which checks to run, and which model the nli check uses."""
@@ -199,3 +182,44 @@ class SemanticCheckSettings:
         if nli_model:
             settings = cls(methods=names, nli_model=nli_model)
         return settings
+
+
+_MISSING_PACKAGE = (
+    'The "nli" check needs sentence-transformers: pip install -e ".[semantic-check]"'
+)
+
+
+class SemanticChecker:
+    """Runs the chosen semantic checks on a parse result."""
+
+    def __init__(self, settings: SemanticCheckSettings) -> None:
+        self.settings = settings
+
+    def ensure_available(self) -> None:
+        """Raise when the configured NLI check has no installed package."""
+        if "nli" not in self.settings.methods:
+            return
+        if importlib.util.find_spec("sentence_transformers") is None:
+            raise ValueError(_MISSING_PACKAGE)
+
+    def _predict(self, pairs):
+        return _default_nli(pairs, self.settings.nli_model)
+
+    def check(self, result: SemanticParseResult) -> list[SemanticFinding]:
+        """Run every configured check and combine its findings."""
+        findings: list[SemanticFinding] = []
+        for method in self.settings.methods:
+            if method == "text":
+                findings.extend(check_text(result))
+            else:
+                findings.extend(check_nli(result, self._predict))
+        return findings
+
+
+def check_meaning(
+    result: SemanticParseResult, method: str = "text"
+) -> list[SemanticFinding]:
+    """Return findings for assertions that do not match the selected checks."""
+    checker = SemanticChecker(SemanticCheckSettings.from_text(method))
+    checker.ensure_available()
+    return checker.check(result)
