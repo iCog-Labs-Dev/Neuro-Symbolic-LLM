@@ -573,9 +573,18 @@ def test_truncation_is_never_a_validation_failure(prior_candidates):
         ["{}"] * prior_candidates + [OutputTruncatedError("token limit")],
         max_corrections=3,
     )
-    with pytest.raises(ModelOutputTruncatedError, match="token limit"):
+    with pytest.raises(ModelOutputTruncatedError, match="token limit") as caught:
         parser.parse("Mira left.")
     assert len(backend.calls) == prior_candidates + 1
+    error = caught.value
+    assert error.attempts == len(backend.calls)
+    if prior_candidates:
+        assert error.kind == "malformed_correction"
+        assert error.correction.attempts == error.attempts
+        assert error.correction.candidate_attempt == prior_candidates
+        assert error.correction.failed_json == {}
+    else:
+        assert error.kind == "initial_response" and error.correction is None
 
 
 def test_correction_backend_failure_is_fatal():

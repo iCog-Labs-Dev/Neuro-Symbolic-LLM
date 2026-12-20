@@ -219,22 +219,19 @@ def _process_record(
             result = parser.parse_document(document, annotations=annotations)
         else:
             result = parser.retry_rejected(saved)
-    except SemanticParseError as error:
-        row.update(kind=error.kind, attempts=error.attempts, error=str(error))
+    except (SemanticParseError, ModelOutputTruncatedError) as error:
+        message = str(error)
+        if isinstance(error, ModelOutputTruncatedError):
+            message = (
+                f"Document {document.document_id!r}: truncated model output: {error}"
+            )
+        row.update(kind=error.kind, attempts=error.attempts, error=message)
         if error.correction is not None:
             row.update(error.correction.model_dump(mode="json"))
         else:
             row.update(
                 document=document.model_dump(mode="json"), annotations=annotations
             )
-        return None, annotations, row
-    except ModelOutputTruncatedError as error:
-        row.update(
-            kind="parse_error",
-            error=str(error),
-            document=document.model_dump(mode="json"),
-            annotations=annotations,
-        )
         return None, annotations, row
     return result, annotations, row
 

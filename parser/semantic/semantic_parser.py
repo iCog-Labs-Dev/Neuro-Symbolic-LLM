@@ -127,7 +127,11 @@ class ModelGenerationError(RuntimeError):
 
 
 class ModelOutputTruncatedError(ModelGenerationError):
-    """Raised when the model's answer for one document hits the token limit."""
+    """A token limit stopped generation for one document, possibly during correction."""
+
+    kind: _RejectionKind = "parse_error"
+    attempts: int = 0
+    correction: CorrectionState | None = None
 
 
 # ── Configuration ──────────────────────────────────────────────────────────────
@@ -1154,6 +1158,10 @@ class ReferenceSemanticParser(_BaseSemanticParser):
             payload, extraction_version = self.generate_extraction_payload(
                 document, catalog=self._catalog, run_discourse=run_discourse
             )
+        except ModelOutputTruncatedError as error:
+            error.kind = "initial_response" if attempts else "routing"
+            error.attempts = attempts
+            raise
         except SemanticParseError as error:
             raise SemanticParseError(
                 f"Document {document.document_id!r}: {error}",
@@ -1218,6 +1226,11 @@ class ReferenceSemanticParser(_BaseSemanticParser):
                     catalog=self._catalog,
                     run_discourse=state.run_discourse,
                 )
+            except ModelOutputTruncatedError as error:
+                error.kind = "malformed_correction"
+                error.attempts = attempts
+                error.correction = state.model_copy(update={"attempts": attempts})
+                raise
             except SemanticParseError as error:
                 raise SemanticParseError(
                     prefix + str(error),

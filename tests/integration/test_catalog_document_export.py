@@ -1112,3 +1112,184 @@ def test_default_export_checkpoint_retains_legacy_budget(tmp_path):
         _parser(), input_path=source, resume=True, **options
     )
     assert result.accepted == 1
+
+
+def _scripted_responses(*responses):
+    prompts = []
+    replies = iter(responses)
+
+    def generate(*, prompt, model):
+        prompts.append(prompt)
+        reply = next(replies)
+        if isinstance(reply, Exception):
+            raise reply
+        return json.dumps(reply)
+
+    return generate, prompts
+
+
+@pytest.mark.parametrize("routing", [True, False])
+def test_truncation_before_candidate_continues_without_replay(tmp_path, routing):
+    source = tmp_path / "input.jsonl"
+    raw = json.dumps(
+        {"text": "First.", "source_dataset": "pilot", "source_domain": "news"}
+    )
+    source.write_text(raw + "\n" + _source_line("second", "Second."), encoding="utf-8")
+    replies = [{"run_discourse": False}] if routing else []
+    generate, calls = _scripted_responses(
+        OutputTruncatedError("token limit"), *replies, target("Second.")
+    )
+    teacher = _parser(generate, enable_routing=routing, max_corrections=3)
+    first = export_catalog_documents(
+        teacher, input_path=source, **_outputs(tmp_path, "first")
+    )
+    (row,) = _rows(first.rejected_path)
+    assert row["kind"] == ("routing" if routing else "initial_response")
+    assert row["attempts"] == (0 if routing else 1)
+    assert "truncated" in row["error"] and "token limit" in row["error"]
+    assert row["document"]["source_text"] == "First." and row["raw_line"] == raw
+    assert row["annotations"] == {"source_dataset": "pilot", "source_domain": "news"}
+    assert (
+        not {"failed_json", "errors", "candidate_attempt", "initial_errors"}
+        & row.keys()
+    )
+    assert _rows(first.output_path)[0]["document"]["document_id"] == "second"
+    next_run = export_catalog_documents(
+        teacher, retry_rejected=first.rejected_path, **_outputs(tmp_path, "replay")
+    )
+    (carried,) = _rows(next_run.rejected_path)
+    assert carried.pop("replay_reason") and carried == row
+    assert len(calls) == 2 + len(replies)
+
+
+@pytest.mark.parametrize("later", [False, True])
+def test_truncated_corrections_resume_from_last_decoded_response(
+    tmp_path, monkeypatch, later
+):
+    source = tmp_path / "input.txt"
+    source.write_text("One.\nTwo.\n", encoding="utf-8")
+    first = target("One.")
+    first["assertions"][0]["predicate"] = "UnknownEvent"
+    extra = [{}] if later else []
+    generate, calls = _scripted_responses(
+        first,
+        *extra,
+        OutputTruncatedError("limit"),
+        target("Two."),
+        OutputTruncatedError("limit"),
+        target("One."),
+    )
+    monkeypatch.setattr(
+        model_config, "create_backend", lambda profile: CallableBackend(generate)
+    )
+
+    def run(option, path, name):
+        return cli.main(
+            [
+                "export-documents",
+                option,
+                str(path),
+                "--output",
+                str(tmp_path / f"{name}.jsonl"),
+                "--max-corrections",
+                "3",
+            ]
+        )
+
+    assert run("--input", source, "original") == 2
+    original = tmp_path / "original.rejected.jsonl"
+    (saved,) = _rows(original)
+    assert saved["kind"] == "malformed_correction" and "truncated" in saved["error"]
+    assert saved["attempts"] == 2 + len(extra) and saved[
+        "candidate_attempt"
+    ] == 1 + len(extra)
+    assert saved["original_assertion_count"] == saved["original_entity_count"] == 1
+    assert "UnknownEvent" in saved["initial_errors"][0]
+    assert ("at least one assertion" if later else "UnknownEvent") in saved["errors"][0]
+    assert saved["failed_json"] == ({} if later else first)
+    assert _rows(tmp_path / "original.jsonl")[0]["document"]["source_text"] == "Two."
+    assert len(calls) == saved["attempts"] + 1
+    assert run("--retry-rejected", original, "replay") == 2
+    replay = tmp_path / "replay.rejected.jsonl"
+    (updated,) = _rows(replay)
+    assert updated == dict(saved, attempts=saved["attempts"] + 1)
+    assert run("--retry-rejected", replay, "final") == 0
+    (recovered,) = _rows(tmp_path / "final.jsonl")
+    assert recovered["document"] == saved["document"]
+    assert _rows(tmp_path / "final.rejected.jsonl") == []
+    assert len(calls) == saved["attempts"] + 3
+    assert calls[-1] == calls[-2] == calls[-4]
+    assert "## VALIDATION CORRECTION" in calls[-1]
+    assert "\n".join(saved["errors"]) in calls[-1]
+    assert json.loads(calls[-1].split("Previous JSON:\n")[1]) == saved["failed_json"]
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_fatal_failure_after_truncation_resumes_without_duplicates(
+    tmp_path, monkeypatch, capsys, replay
+):
+    texts = ["One.", "Two.", "Three."]
+    if replay:
+        source = _failed_export(tmp_path, *texts)
+        option = "--retry-rejected"
+    else:
+        source = tmp_path / "input.txt"
+        source.write_text("\n".join(texts), encoding="utf-8")
+        option = "--input"
+    before = source.read_bytes()
+    generate, calls = _scripted_responses(
+        target("One."),
+        *([] if replay else [{}]),
+        OutputTruncatedError("limit"),
+        ConnectionError("offline"),
+        target("Three."),
+    )
+    monkeypatch.setattr(
+        model_config, "create_backend", lambda profile: CallableBackend(generate)
+    )
+    args = [
+        option,
+        str(source),
+        "--output",
+        str(tmp_path / "out.jsonl"),
+        "--max-corrections",
+        "3",
+    ]
+    assert catalog_document_cli.main(args) == 1
+    assert "ConnectionError" in capsys.readouterr().err
+    checkpoint = tmp_path / "out.jsonl.checkpoint.json"
+    state = json.loads(checkpoint.read_bytes())
+    assert (state["line_number"], state["accepted"], state["rejected"]) == (2, 1, 1)
+    assert not (tmp_path / "out.jsonl").exists()
+    assert catalog_document_cli.main([*args, "--resume"]) == 2
+    assert [r["document"]["source_text"] for r in _rows(tmp_path / "out.jsonl")] == [
+        "One.",
+        "Three.",
+    ]
+    (row,) = _rows(tmp_path / "out.rejected.jsonl")
+    assert row["line_number"] == 2 and row["document"]["source_text"] == "Two."
+    assert (row["attempts"], row["candidate_attempt"]) == (2, 1)
+    assert "truncated" in row["error"] and row["failed_json"] == {}
+    assert calls[-2] == calls[-1] and len(calls) == (4 if replay else 5)
+    assert not checkpoint.exists() and source.read_bytes() == before
+
+
+def test_internal_error_is_fatal_during_replay(tmp_path, monkeypatch):
+    source = _failed_export(tmp_path, "One.")
+    parser = _parser(lambda **_: json.dumps(target("One.")))
+
+    def broken(*args, **kwargs):
+        raise ValueError("unexpected failure")
+
+    monkeypatch.setattr(parser, "_validate_or_errors", broken)
+    with pytest.raises(ValueError, match="unexpected failure"):
+        export_catalog_documents(
+            parser, retry_rejected=source, **_outputs(tmp_path, "next")
+        )
+    assert (tmp_path / "next.rejected.jsonl.partial").read_bytes() == b""
+    assert (
+        json.loads((tmp_path / "next.jsonl.checkpoint.json").read_bytes())[
+            "line_number"
+        ]
+        == 0
+    )
