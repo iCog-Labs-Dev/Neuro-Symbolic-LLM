@@ -18,6 +18,7 @@ from parser.semantic.backends import CallableBackend, OutputTruncatedError
 from parser.semantic.catalog_document_export import export_catalog_documents
 from parser.semantic.catalog_student import validate_catalog_student_pair
 from parser.semantic.schema import SEMANTIC_CONTRACT_VERSION, SemanticParseResult
+from parser.semantic.semantic_check import SemanticChecker, SemanticFinding
 from parser.semantic.semantic_parser import (
     ModelGenerationError,
     ReferenceSemanticParser,
@@ -563,7 +564,7 @@ def test_semantic_check_writes_findings_only_when_enabled(tmp_path: Path) -> Non
 
 
 def test_unknown_semantic_check_is_rejected(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="semantic_check"):
+    with pytest.raises(ValueError, match="Unknown semantic check"):
         export_catalog_documents(
             _parser(),
             input_path=tmp_path / "source.jsonl",
@@ -571,3 +572,79 @@ def test_unknown_semantic_check_is_rejected(tmp_path: Path) -> None:
             rejected_path=tmp_path / "rejected.jsonl",
             semantic_check="bogus",
         )
+
+
+def test_missing_nli_package_fails_before_export_files(tmp_path: Path, monkeypatch):
+    input_path = tmp_path / "source.jsonl"
+    input_path.write_text(_source_line("doc-1", "Mira left.") + "\n", encoding="utf-8")
+    monkeypatch.setattr("importlib.util.find_spec", lambda name: None)
+    output_path = tmp_path / "out.jsonl"
+    rejected_path = tmp_path / "rejected.jsonl"
+    metadata_path = tmp_path / "metadata.jsonl"
+    with pytest.raises(ValueError, match="pip install"):
+        export_catalog_documents(
+            _parser(),
+            input_path=input_path,
+            output_path=output_path,
+            rejected_path=rejected_path,
+            metadata_output=metadata_path,
+            semantic_check="nli",
+        )
+    assert not output_path.exists()
+    assert not rejected_path.exists()
+    assert not metadata_path.exists()
+    assert not output_path.with_name(output_path.name + ".checkpoint.json").exists()
+
+
+def test_cli_accepts_combined_semantic_check_and_refuses_typo() -> None:
+    parser = cli.build_argument_parser()
+    arguments = parser.parse_args(
+        [
+            "export-documents",
+            "--input",
+            "source.jsonl",
+            "--output",
+            "output.jsonl",
+            "--semantic-check",
+            "text+nli",
+        ]
+    )
+    assert arguments.semantic_check == "text+nli"
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            [
+                "export-documents",
+                "--input",
+                "source.jsonl",
+                "--output",
+                "output.jsonl",
+                "--semantic-check",
+                "txt",
+            ]
+        )
+
+
+def test_export_result_counts_documents_with_findings(
+    tmp_path: Path, monkeypatch
+) -> None:
+    input_path = tmp_path / "source.jsonl"
+    input_path.write_text(_source_line("doc-1", "Mira left.") + "\n", encoding="utf-8")
+    monkeypatch.setattr(
+        SemanticChecker,
+        "check",
+        lambda self, result: [
+            SemanticFinding(
+                assertion_index=0,
+                category="unsupported",
+                message="The evidence contradicts the assertion.",
+            )
+        ],
+    )
+    result = export_catalog_documents(
+        _parser(),
+        input_path=input_path,
+        output_path=tmp_path / "out.jsonl",
+        rejected_path=tmp_path / "rejected.jsonl",
+        semantic_check="text",
+    )
+    assert result.semantic_findings == 1

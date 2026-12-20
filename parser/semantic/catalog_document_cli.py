@@ -71,6 +71,11 @@ def run_export(arguments: argparse.Namespace) -> int:
         return 1
     print(f"Accepted: {result.accepted} -> {result.output_path}")
     print(f"Rejected: {result.rejected} -> {result.rejected_path}")
+    if getattr(arguments, "semantic_check", "off") != "off":
+        print(
+            f"Semantic findings: {result.semantic_findings} "
+            f"of {result.accepted} documents"
+        )
     if result.student_pairs_path is not None:
         print(f"Student pairs: {result.accepted} -> {result.student_pairs_path}")
     print(f"Source metadata: {result.metadata_path}")
