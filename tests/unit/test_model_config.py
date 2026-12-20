@@ -23,6 +23,51 @@ def test_can_select_named_profile() -> None:
     assert profile.model
 
 
+def test_semantic_check_loads_and_defaults_to_off(tmp_path) -> None:
+    config = tmp_path / "models.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            {
+                "active": "checked",
+                "profiles": {
+                    "checked": {
+                        "provider": "ollama",
+                        "model": "m",
+                        "semantic_check": "text+nli",
+                    },
+                    "unchecked": {"provider": "ollama", "model": "m"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert load_model_profile(config).semantic_check == "text+nli"
+    assert load_model_profile(config, profile_name="unchecked").semantic_check == "off"
+
+
+def test_semantic_check_rejects_invalid_profile_value(tmp_path) -> None:
+    config = tmp_path / "models.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            {
+                "active": "bad",
+                "profiles": {
+                    "bad": {
+                        "provider": "ollama",
+                        "model": "m",
+                        "semantic_check": "bad",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="semantic_check"):
+        load_model_profile(config)
+
+
 def test_catalog_ollama_profile_is_explicit_and_legacy_profile_is_unchanged() -> None:
     legacy = load_model_profile(profile_name="ollama")
     catalog = load_model_profile(profile_name="ollama_catalog")

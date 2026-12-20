@@ -150,6 +150,8 @@ findings = checker.check(result)
 
 The CLI flag is `--semantic-check off|text|nli|text+nli`, default `off`;
 findings go to export metadata as `semantic_findings`.
+The default can also be set with `semantic_check` in the model profile, and
+the CLI flag overrides it.
 
 For measurements run `python -m scripts.evaluate_semantic_check --help`.
 

@@ -90,10 +90,10 @@ def add_document_export_arguments(arguments: argparse.ArgumentParser) -> None:
     arguments.add_argument(
         "--semantic-check",
         type=_semantic_check_type,
-        default="off",
+        default=None,
         help="off, text, nli, or a combination such as text+nli; check "
         "accepted assertions and write findings to the metadata sidecar "
-        "(default: off)",
+        "(default: model profile or off)",
     )
     arguments.add_argument(
         "--resume", action="store_true", help="resume a matching interrupted export"

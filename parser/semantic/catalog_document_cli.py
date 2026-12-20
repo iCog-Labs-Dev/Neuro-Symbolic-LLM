@@ -10,7 +10,10 @@ from pathlib import Path
 from parser.ontology.catalog import load_manifest_catalog, load_ontology_catalog
 from parser.semantic.catalog_document_export import export_catalog_documents
 from parser.semantic.cli import add_document_export_arguments
-from parser.semantic.model_config import build_reference_semantic_parser
+from parser.semantic.model_config import (
+    build_reference_semantic_parser,
+    load_model_profile,
+)
 from parser.semantic.semantic_parser import (
     ModelGenerationError,
 )
@@ -44,6 +47,11 @@ def run_export(arguments: argparse.Namespace) -> int:
                 else ()
             )
             catalog, _ = load_manifest_catalog(*manifest_arguments)
+        profile = load_model_profile(arguments.config, profile_name=arguments.profile)
+        semantic_check = getattr(arguments, "semantic_check", None)
+        if semantic_check is None:
+            semantic_check = profile.semantic_check
+        arguments.semantic_check = semantic_check
         parser = build_reference_semantic_parser(
             arguments.config,
             profile_name=arguments.profile,
@@ -62,7 +70,7 @@ def run_export(arguments: argparse.Namespace) -> int:
             metadata_output=getattr(arguments, "metadata_output", None),
             include_metta=getattr(arguments, "include_metta", False),
             asserted_only=getattr(arguments, "asserted_only", False),
-            semantic_check=getattr(arguments, "semantic_check", "off"),
+            semantic_check=semantic_check,
             resume=getattr(arguments, "resume", False),
             progress_every=getattr(arguments, "progress_every", 100),
         )
