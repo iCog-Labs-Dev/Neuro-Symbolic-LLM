@@ -659,3 +659,58 @@ def test_exported_results_convert_to_valid_miner_documents(tmp_path: Path) -> No
     assert [document.document_id for document in documents] == ["doc-1", "doc-2"]
     assert documents[0].assertions[0].predicate == "Event"
     assert documents[0].parser.ontology_versions == catalog.versions
+
+
+def _outputs(tmp_path, stem):
+    return {
+        "output_path": tmp_path / f"{stem}.jsonl",
+        "rejected_path": tmp_path / f"{stem}.rejected.jsonl",
+    }
+
+
+def _rows(path):
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_rejections_preserve_raw_source_state_and_annotations(tmp_path):
+    source = tmp_path / "input.jsonl"
+    text = "ሚራ left.\nSecond line."
+    annotations = {"source_dataset": "pilot", "source_domain": "news"}
+    raw = json.dumps({"text": text, **annotations}, ensure_ascii=False)
+    source.write_text(
+        "\n".join(
+            [raw, "bad", _source_line("doc-2", "A."), _source_line("doc-3", "B.")]
+        ),
+        encoding="utf-8",
+    )
+    candidate = target(text)
+    candidate["assertions"][0]["confidence"] = 9
+    answers = iter(["{}", json.dumps(candidate), "bad", "[]", json.dumps(target("B."))])
+    parser = _parser(lambda **kw: next(answers), max_corrections=2)
+    output = _outputs(tmp_path, "parsed")
+    result = export_catalog_documents(parser, input_path=source, **output)
+    assert (result.accepted, result.rejected) == (1, 3)
+    row, invalid, malformed = _rows(result.rejected_path)
+    assert (row["kind"], row["line_number"], row["raw_line"]) == (
+        "malformed_correction",
+        1,
+        raw,
+    )
+    assert row["attempts"] == 3 and row["candidate_attempt"] == 2
+    assert row["failed_json"] == candidate and row["annotations"] == annotations
+    assert (
+        row["document"]["source_text"] == text
+        and row["document"]["corpus_id"] == "pilot"
+    )
+    assert (
+        "confidence" in row["errors"][0] and "at least one" in row["initial_errors"][0]
+    )
+    assert "invalid correction JSON" in row["error"]
+    assert row["original_assertion_count"] == row["original_entity_count"] == 0
+    assert invalid["kind"] == "invalid_source" and invalid["attempts"] == 0
+    assert malformed["kind"] == "initial_response" and malformed["attempts"] == 1
+    assert malformed["document"]["document_id"] == "doc-2"
+    assert "failed_json" not in malformed and "failed_json" not in invalid
+    (accepted,) = _rows(result.output_path)
+    assert accepted["document"]["document_id"] == "doc-3"
+    assert "attempts" not in accepted

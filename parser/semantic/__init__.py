@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     )
     from parser.semantic.semantic_parser import (
         PARSER_VERSION,
+        CorrectionState,
         DistilledSemanticParser,
         ModelGenerationError,
         ReferenceSemanticParser,
@@ -112,6 +113,7 @@ _EXPORTS = {
     **dict.fromkeys(
         (
             "PARSER_VERSION",
+            "CorrectionState",
             "DistilledSemanticParser",
             "ModelGenerationError",
             "ReferenceSemanticParser",
@@ -124,6 +126,7 @@ _EXPORTS = {
 __all__ = [
     "AnthropicBackend",
     "CallableBackend",
+    "CorrectionState",
     "DistillationRecord",
     "DistilledSemanticParser",
     "GeminiBackend",

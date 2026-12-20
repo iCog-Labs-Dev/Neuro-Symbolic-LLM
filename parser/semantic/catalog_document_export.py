@@ -15,13 +15,15 @@ from pathlib import Path
 from typing import Any
 
 from parser.semantic.document_metadata import document_metadata, metadata_path
-from parser.semantic.schema import SourceDocument
+from parser.semantic.schema import SemanticParseResult, SourceDocument
 from parser.semantic.semantic_parser import (
     ModelOutputTruncatedError,
     ReferenceSemanticParser,
+    SemanticParseError,
 )
 
 _SOURCE_FIELDS = frozenset({"document_id", "corpus_id", "source_text"})
+_ANNOTATION_FIELDS = ("source_dataset", "source_domain")
 _IDENTIFIER = re.compile(r"^[^\s]+$")
 
 
@@ -70,14 +72,14 @@ def source_record(
         if (
             not isinstance(value, dict)
             or "text" not in value
-            or set(value) - {"text", "source_dataset", "source_domain"}
+            or set(value) - {"text", *_ANNOTATION_FIELDS}
         ):
             raise ValueError(
                 "Expected source IDs/text or the text/dataset/domain manifest"
             )
         text = value["text"]
         metadata = {}
-        for field in ("source_dataset", "source_domain"):
+        for field in _ANNOTATION_FIELDS:
             item = value.get(field)
             if item is not None:
                 if not isinstance(item, str) or not item.strip():
@@ -95,6 +97,65 @@ def source_record(
         )
     identifier = "text-" + sha256(text.encode("utf-8")).hexdigest()
     return identifier, namespace, text, metadata
+
+
+def _process_record(
+    parser: ReferenceSemanticParser,
+    raw: str,
+    number: int,
+    *,
+    jsonl: bool,
+    corpus_id: str,
+    seen: set[tuple[str, str]],
+    completed: bool,
+) -> tuple[SemanticParseResult | None, dict[str, str], dict[str, Any]]:
+    """Resolve one input, rebuilding only its identity for completed records."""
+    row: dict[str, Any] = {"line_number": number, "raw_line": raw}
+    try:
+        doc_id, corpus, text, annotations = source_record(
+            raw, jsonl=jsonl, corpus_id=corpus_id
+        )
+        document = SourceDocument(
+            document_id=doc_id, corpus_id=corpus, source_text=text
+        )
+    except ValueError as error:
+        row.update(kind="invalid_source", attempts=0, error=str(error))
+        return None, {}, row
+
+    key = document.corpus_id, document.document_id
+    if key in seen:
+        row.update(
+            kind="duplicate",
+            error=f"Duplicate source document {key!r}",
+            document=document.model_dump(mode="json"),
+            annotations=annotations,
+        )
+        row.setdefault("attempts", 0)
+        return None, annotations, row
+    seen.add(key)
+    if completed:
+        return None, annotations, row
+
+    try:
+        result = parser.parse_document(document, annotations=annotations)
+    except SemanticParseError as error:
+        row.update(kind=error.kind, attempts=error.attempts, error=str(error))
+        if error.correction is not None:
+            row.update(error.correction.model_dump(mode="json"))
+        else:
+            row.update(
+                document=document.model_dump(mode="json"), annotations=annotations
+            )
+        return None, annotations, row
+    except ModelOutputTruncatedError as error:
+        row.update(
+            kind="parse_error",
+            error=str(error),
+            document=document.model_dump(mode="json"),
+            annotations=annotations,
+        )
+        return None, annotations, row
+    return result, annotations, row
 
 
 def export_catalog_documents(
@@ -271,46 +332,23 @@ def export_catalog_documents(
                 with source.open(encoding="utf-8") as source_file:
                     for number, line in enumerate(source_file, 1):
                         raw = line.removesuffix("\n").removesuffix("\r")
-                        if number <= state["line_number"]:
-                            try:
-                                doc_id, corpus, _, _ = source_record(
-                                    raw,
-                                    jsonl=source.suffix.lower() == ".jsonl",
-                                    corpus_id=corpus_id or source.stem,
-                                )
-                                seen.add((corpus, doc_id))
-                            except ValueError:
-                                pass
+                        completed = number <= state["line_number"]
+                        result, annotations, row = _process_record(
+                            parser,
+                            raw,
+                            number,
+                            jsonl=source.suffix.lower() == ".jsonl",
+                            corpus_id=corpus_id or source.stem,
+                            seen=seen,
+                            completed=completed,
+                        )
+                        if completed:
                             continue
-                        try:
-                            doc_id, corpus, text, annotations = source_record(
-                                raw,
-                                jsonl=source.suffix.lower() == ".jsonl",
-                                corpus_id=corpus_id or source.stem,
-                            )
-                            key = corpus, doc_id
-                            if key in seen:
-                                raise ValueError(f"Duplicate source document {key!r}")
-                            seen.add(key)
-                            result = parser.parse_document(
-                                SourceDocument(
-                                    document_id=doc_id,
-                                    corpus_id=corpus,
-                                    source_text=text,
-                                )
-                            )
-                        # A truncated answer is a problem with this document,
-                        # not with the backend, so it is rejected like the rest.
-                        except (ValueError, ModelOutputTruncatedError) as error:
+                        if result is None:
                             write(
                                 "rejected",
                                 json.dumps(
-                                    {
-                                        "line_number": number,
-                                        "raw_line": raw,
-                                        "error": str(error),
-                                    },
-                                    ensure_ascii=False,
+                                    row, ensure_ascii=False, separators=(",", ":")
                                 ),
                             )
                             state["rejected"] += 1

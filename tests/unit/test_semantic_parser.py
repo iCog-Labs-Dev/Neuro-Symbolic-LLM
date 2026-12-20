@@ -934,3 +934,94 @@ def test_quote_with_other_words_is_still_rejected() -> None:
 
     with pytest.raises(SemanticParseError, match="not in the source text"):
         parser.parse(source)
+
+
+@pytest.mark.parametrize("budget", [0, 2])
+def test_saved_candidate_matches_last_validation_failure(budget):
+    from parser.semantic import CorrectionState
+
+    source = "Mira left."
+    original = {"entities": "invalid", "assertions": [{}, {}]}
+    latest = target(source)
+    latest["assertions"][0]["confidence"] = 9
+    responses = [original, {}, latest][: budget + 1]
+    parser, backend = _teacher(
+        [json.dumps(item) for item in responses], max_corrections=budget
+    )
+    document = SourceDocument(
+        document_id="doc-7", corpus_id="pilot", source_text=source, context="Earlier."
+    )
+    annotations = {"source_domain": "news"}
+    with pytest.raises(SemanticParseError) as caught:
+        parser.parse_document(document, annotations=annotations)
+    error = caught.value
+    state = error.correction
+    assert error.kind == "validation"
+    assert state.document == document and state.annotations == annotations
+    assert state.attempts == state.candidate_attempt == len(backend.calls) == budget + 1
+    assert state.failed_json == responses[-1]
+    assert state.original_assertion_count == 2 and state.original_entity_count is None
+    assert state.initial_errors[0].startswith("entities: Input should be a valid list")
+    assert state.ontology_versions == parser.ontology_versions
+    assert state.prompt_version == parser.prompt_version
+    assert CorrectionState.model_validate_json(state.model_dump_json()) == state
+    if budget:
+        assert state.errors == [
+            "assertions[0].confidence (Event): Input should be less than or equal to 1, got 9"
+        ]
+    else:
+        assert state.errors == state.initial_errors
+    wrapped = SemanticParseError(
+        "failure", attempts=99, annotations={}, correction=state
+    )
+    assert wrapped.attempts == state.attempts
+    assert wrapped.document == document and wrapped.annotations == annotations
+
+
+@pytest.mark.parametrize("later", [False, True])
+def test_malformed_correction_keeps_candidate_attempt_and_own_errors(later):
+    first = target("Mira left.")
+    first["assertions"][0]["predicate"] = "Invented"
+    responses = [json.dumps(first)] + (["{}"] if later else []) + ["not json"]
+    parser, backend = _teacher(responses, max_corrections=4)
+    with pytest.raises(SemanticParseError) as caught:
+        parser.parse("Mira left.")
+    error = caught.value
+    assert error.kind == "malformed_correction"
+    state = error.correction
+    assert state.attempts == len(backend.calls) == len(responses)
+    assert state.candidate_attempt == state.attempts - 1
+    assert state.failed_json == ({} if later else first)
+    assert "Invented" in state.initial_errors[0]
+    assert ("at least one assertion" if later else "Invented") in state.errors[0]
+    assert state.original_entity_count == state.original_assertion_count == 1
+    assert "invalid correction JSON" in str(error)
+
+
+@pytest.mark.parametrize(
+    "routing, response", [(True, "{}"), (False, "{"), (False, "[]")]
+)
+def test_no_recovery_state_before_first_object(routing, response):
+    parser, backend = _teacher(response, enable_routing=routing, max_corrections=3)
+    with pytest.raises(SemanticParseError) as caught:
+        parser.parse("Mira left.")
+    error = caught.value
+    assert error.kind == ("routing" if routing else "initial_response")
+    assert error.attempts == (0 if routing else 1)
+    assert error.document.source_text == "Mira left."
+    assert error.correction is None and len(backend.calls) == 1
+
+
+def test_retry_rejected_does_not_mutate_input_state():
+    parser, _ = _teacher("{}", max_corrections=0)
+    with pytest.raises(SemanticParseError) as caught:
+        parser.parse("Mira left.")
+    state = caught.value.correction
+    before = state.model_dump_json()
+    parser, backend = _teacher('{"entities": "bad"}', max_corrections=1)
+    with pytest.raises(SemanticParseError) as retried:
+        parser.retry_rejected(state)
+    assert len(backend.calls) == 1
+    assert state.model_dump_json() == before
+    assert retried.value.correction.failed_json == {"entities": "bad"}
+    assert retried.value.correction.attempts == 2

@@ -16,10 +16,10 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from reprlib import repr as short_repr
-from typing import Any, Final
+from typing import Annotated, Any, Final, Literal
 
 import torch
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from parser.grammar.atomese import LinkAtom
@@ -54,9 +54,72 @@ from parser.semantic.schema import (
     SourceQuote,
 )
 
+_NonBlank = Annotated[str, Field(pattern=r"\S")]
+_RejectionKind = Literal[
+    "parse_error", "routing", "initial_response", "malformed_correction", "validation"
+]
+
+
+def _output_count(payload: dict[str, Any], field: str) -> int | None:
+    """Count raw entries before repairs, leaving malformed list sizes unknown."""
+    values = payload.get(field, [])
+    return len(values) if isinstance(values, list) else None
+
+
+class CorrectionState(BaseModel):
+    """Keep the latest failed teacher object, its diagnostics and extraction context."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+    document: SourceDocument
+    annotations: dict[str, _NonBlank]
+    failed_json: dict[str, Any]
+    errors: list[_NonBlank] = Field(min_length=1)
+    initial_errors: list[_NonBlank] | None = Field(default=None, min_length=1)
+    attempts: int = Field(ge=1)
+    # The response that produced failed_json, excluding subsequent undecodable replies.
+    candidate_attempt: int = Field(ge=1)
+    original_assertion_count: int | None = Field(ge=0)
+    original_entity_count: int | None = Field(ge=0)
+    run_discourse: bool
+    prompt_version: _NonBlank
+    ontology_versions: list[_NonBlank] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_attempts(self) -> CorrectionState:
+        """Check the candidate's position and any still-verifiable initial values."""
+        if self.candidate_attempt > self.attempts:
+            raise ValueError("Candidate attempt exceeds total attempts")
+        if self.candidate_attempt == 1:
+            if self.initial_errors is not None and self.errors != self.initial_errors:
+                raise ValueError("Initial diagnostics do not match the first candidate")
+            if self.original_assertion_count != _output_count(
+                self.failed_json, "assertions"
+            ) or self.original_entity_count != _output_count(
+                self.failed_json, "entities"
+            ):
+                raise ValueError("Original counts do not match the first candidate")
+        return self
+
 
 class SemanticParseError(ValueError):
-    """Raised when model output cannot be converted into valid semantics."""
+    """A parse failure. Saved state takes precedence over attempts, document and annotations."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: _RejectionKind = "parse_error",
+        attempts: int = 0,
+        document: SourceDocument | None = None,
+        annotations: dict[str, str] | None = None,
+        correction: CorrectionState | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.correction = correction
+        self.attempts = correction.attempts if correction else attempts
+        self.document = correction.document if correction else document
+        self.annotations = correction.annotations if correction else (annotations or {})
 
 
 class ModelGenerationError(RuntimeError):
@@ -112,10 +175,10 @@ def _candidate_location(
     return path or "extraction"
 
 
-def _validation_feedback(error: Exception, candidate: dict[str, Any]) -> str:
+def _validation_feedback(error: Exception, candidate: dict[str, Any]) -> list[str]:
     """Render schema locations against the failed JSON without echoing entire objects."""
     if not isinstance(error, ValidationError):
-        return str(error)
+        return [str(error)]
 
     lines = []
     for problem in error.errors(include_url=False, include_context=False):
@@ -135,7 +198,7 @@ def _validation_feedback(error: Exception, candidate: dict[str, Any]) -> str:
             )
             message += f", got {actual}"
         lines.append(f"{path}: {message}")
-    return "\n".join(lines)
+    return lines
 
 
 def _standalone_assertions(
@@ -938,7 +1001,7 @@ class ReferenceSemanticParser(_BaseSemanticParser):
         self,
         document: SourceDocument,
         payload: dict[str, Any],
-        validation_error: Exception,
+        validation_error: Exception | list[str],
         *,
         catalog: OntologyCatalog,
         run_discourse: bool,
@@ -952,6 +1015,11 @@ class ReferenceSemanticParser(_BaseSemanticParser):
             run_discourse=run_discourse,
         )
 
+        errors = (
+            _validation_feedback(validation_error, payload)
+            if isinstance(validation_error, Exception)
+            else validation_error
+        )
         repair_prompt = (
             original_prompt.text
             + "\n\n## VALIDATION CORRECTION\n"
@@ -972,7 +1040,7 @@ class ReferenceSemanticParser(_BaseSemanticParser):
             + "Return the complete corrected SemanticExtraction "
             "JSON only.\n\n"
             + "Validation errors:\n"
-            + _validation_feedback(validation_error, payload)
+            + "\n".join(errors)
             + "\n\nPrevious JSON:\n"
             + json.dumps(payload, ensure_ascii=False, indent=2)
         )
@@ -1046,69 +1114,125 @@ class ReferenceSemanticParser(_BaseSemanticParser):
         self.validate_arguments(result)
         return result
 
-    def parse_document(
+    def _validate_or_errors(
         self,
         document: SourceDocument,
+        payload: dict[str, Any],
         *,
-        aliases: Mapping[str, str] | None = None,
-    ) -> SemanticParseResult:
-        """Route and extract once, then correct invalid candidates up to budget."""
+        prompt_version: str,
+        aliases: Mapping[str, str] | None,
+    ) -> SemanticParseResult | list[str]:
+        """Return a validated result or the diagnostics for this exact candidate."""
         try:
-            prompt_versions: list[str] = []
-            run_discourse = False
-            if self._config.enable_routing:
-                route, router_version = self.route_document(document)
-                run_discourse = route.run_discourse
-                prompt_versions.append(router_version)
-
-            payload, extraction_version = self.generate_extraction_payload(
-                document,
-                catalog=self._catalog,
-                run_discourse=run_discourse,
+            return self._validate_candidate(
+                document, payload, aliases=aliases, prompt_version=prompt_version
             )
-            prompt_versions.append(extraction_version)
-            prompt_version = "|".join(prompt_versions)
-
-            corrections = 0
-            while True:
-                try:
-                    return self._validate_candidate(
-                        document,
-                        payload,
-                        aliases=aliases,
-                        prompt_version=prompt_version,
-                    )
-                except (
-                    SemanticNormalizationError,
-                    SemanticParseError,
-                    ValidationError,
-                ) as error:
-                    if corrections == self.max_corrections:
-                        feedback = _validation_feedback(error, payload)
-                        if corrections == 0:
-                            raise SemanticParseError(feedback) from error
-                        raise SemanticParseError(
-                            f"Extraction failed (corrections attempted: {corrections}). "
-                            f"{feedback}"
-                        ) from error
-
-                    payload = self.repair_extraction_payload(
-                        document,
-                        payload,
-                        error,
-                        catalog=self._catalog,
-                        run_discourse=run_discourse,
-                    )
-                    corrections += 1
-
         except (
             SemanticNormalizationError,
             SemanticParseError,
             ValidationError,
         ) as error:
+            return _validation_feedback(error, payload)
+
+    def parse_document(
+        self,
+        document: SourceDocument,
+        *,
+        aliases: Mapping[str, str] | None = None,
+        annotations: dict[str, str] | None = None,
+    ) -> SemanticParseResult:
+        """Route and extract once, then correct only a decoded invalid object."""
+        versions = []
+        run_discourse = False
+        attempts = 0
+        try:
+            if self._config.enable_routing:
+                route, router_version = self.route_document(document)
+                run_discourse = route.run_discourse
+                versions.append(router_version)
+            attempts = 1
+            payload, extraction_version = self.generate_extraction_payload(
+                document, catalog=self._catalog, run_discourse=run_discourse
+            )
+        except SemanticParseError as error:
             raise SemanticParseError(
-                f"Document {document.document_id!r}: {error}"
+                f"Document {document.document_id!r}: {error}",
+                kind="initial_response" if attempts else "routing",
+                attempts=attempts,
+                document=document,
+                annotations=annotations,
             ) from error
+
+        versions.append(extraction_version)
+        prompt_version = "|".join(versions)
+        outcome = self._validate_or_errors(
+            document, payload, aliases=aliases, prompt_version=prompt_version
+        )
+        if isinstance(outcome, SemanticParseResult):
+            return outcome
+
+        state = CorrectionState(
+            document=document,
+            annotations=annotations or {},
+            failed_json=payload,
+            errors=outcome,
+            initial_errors=outcome,
+            attempts=1,
+            candidate_attempt=1,
+            original_assertion_count=_output_count(payload, "assertions"),
+            original_entity_count=_output_count(payload, "entities"),
+            run_discourse=run_discourse,
+            prompt_version=prompt_version,
+            ontology_versions=self.ontology_versions,
+        )
+        return self.retry_rejected(state, aliases=aliases)
+
+    def retry_rejected(
+        self, state: CorrectionState, *, aliases: Mapping[str, str] | None = None
+    ) -> SemanticParseResult:
+        """Try up to max_corrections corrections, retaining the last failure on error."""
+        prefix = f"Document {state.document.document_id!r}: "
+        for _ in range(self.max_corrections):
+            attempts = state.attempts + 1
+            try:
+                payload = self.repair_extraction_payload(
+                    state.document,
+                    state.failed_json,
+                    state.errors,
+                    catalog=self._catalog,
+                    run_discourse=state.run_discourse,
+                )
+            except SemanticParseError as error:
+                raise SemanticParseError(
+                    prefix + str(error),
+                    kind="malformed_correction",
+                    correction=state.model_copy(update={"attempts": attempts}),
+                ) from error
+
+            outcome = self._validate_or_errors(
+                state.document,
+                payload,
+                aliases=aliases,
+                prompt_version=state.prompt_version,
+            )
+            if isinstance(outcome, SemanticParseResult):
+                return outcome
+            state = state.model_copy(
+                update={
+                    "attempts": attempts,
+                    "candidate_attempt": attempts,
+                    "failed_json": payload,
+                    "errors": outcome,
+                }
+            )
+
+        if state.attempts > 1:
+            prefix += (
+                f"Extraction failed (corrections attempted: {state.attempts - 1}). "
+            )
+        raise SemanticParseError(
+            prefix + "\n".join(state.errors), kind="validation", correction=state
+        )
 
 
 # ── Distilled Parser (Student) ──────────────────────────────────────────────
