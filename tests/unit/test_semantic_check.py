@@ -21,6 +21,9 @@ def _result(
     factuality="asserted",
     predicate="Evaluation",
     entity_type="Entity",
+    assertion_count=1,
+    evidence_texts=None,
+    evidence_quotes=None,
 ):
     entities = (
         [
@@ -34,17 +37,27 @@ def _result(
         else []
     )
     arguments = [SimpleNamespace(entity_id="e1", role="measure")] if mention else []
-    assertion = SimpleNamespace(
-        predicate=predicate,
-        relation="sit",
-        polarity=polarity,
-        modality=modality,
-        factuality=factuality,
-        arguments=arguments,
-        evidence=[SimpleNamespace(text=evidence_text)],
-    )
+    texts = evidence_texts or [evidence_text] * assertion_count
+    assertions = []
+    for text in texts:
+        evidence = (
+            [SimpleNamespace(text=quote) for quote in evidence_quotes]
+            if evidence_quotes is not None
+            else [SimpleNamespace(text=text)]
+        )
+        assertions.append(
+            SimpleNamespace(
+                predicate=predicate,
+                relation="sit",
+                polarity=polarity,
+                modality=modality,
+                factuality=factuality,
+                arguments=arguments,
+                evidence=evidence,
+            )
+        )
     return SimpleNamespace(
-        extraction=SimpleNamespace(entities=entities, assertions=[assertion])
+        extraction=SimpleNamespace(entities=entities, assertions=assertions)
     )
 
 
@@ -175,6 +188,78 @@ def test_nli_contradiction_is_flagged():
 
 def test_nli_entailment_is_fine():
     assert check_nli(_result("a dog barked", mention="dog"), _fake_nli) == []
+
+
+def test_rules_find_only_the_second_of_three_assertions() -> None:
+    result = _result(
+        "Nora opened.",
+        evidence_texts=[
+            "Nora opened.",
+            "Nora did not open.",
+            "Nora opened.",
+        ],
+    )
+    findings = check_rules(result)
+    assert len(findings) == 1
+    assert findings[0].assertion_index == 1
+
+
+def test_nli_finds_only_the_second_of_three_assertions(monkeypatch) -> None:
+    checker = SemanticChecker(SemanticCheckSettings(methods=("nli",)))
+    monkeypatch.setattr(
+        checker,
+        "_predict",
+        lambda pairs: [[0, 5, 0], [5, 0, 0], [0, 5, 0]],
+    )
+    findings = checker.check(
+        _result(
+            "Nora opened.",
+            evidence_texts=[
+                "Nora opened.",
+                "Nora did not open.",
+                "Nora opened.",
+            ],
+        )
+    )
+    assert len(findings) == 1
+    assert findings[0].assertion_index == 1
+
+
+def test_rules_use_both_evidence_quotes() -> None:
+    result = _result(
+        "ignored",
+        evidence_quotes=("Nora opened.", "Nora did not open."),
+    )
+    findings = check_rules(result)
+    assert [(f.assertion_index, f.category) for f in findings] == [(0, "polarity")]
+
+
+def test_nli_joins_both_evidence_quotes(monkeypatch) -> None:
+    checker = SemanticChecker(SemanticCheckSettings(methods=("nli",)))
+    pairs = []
+
+    def predict(value):
+        pairs.extend(value)
+        return [[0, 5, 0]]
+
+    monkeypatch.setattr(checker, "_predict", predict)
+    checker.check(
+        _result(
+            "ignored",
+            evidence_quotes=("Nora opened.", "Nora did not open."),
+        )
+    )
+    assert pairs == [("Nora opened. Nora did not open.", "sit")]
+
+
+def test_all_finding_categories_are_known(monkeypatch) -> None:
+    checker = SemanticChecker(SemanticCheckSettings(methods=("text", "nli")))
+    monkeypatch.setattr(checker, "_predict", lambda pairs: [[5, 0, 0]])
+    findings = checker.check(_result("He did not pay."))
+    assert all(
+        finding.category in {"polarity", "modality", "contradicted"}
+        for finding in findings
+    )
 
 
 def test_check_meaning_off_returns_nothing():

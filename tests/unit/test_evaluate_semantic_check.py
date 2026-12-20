@@ -2,11 +2,13 @@
 
 import csv
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from parser.semantic.schema import SemanticParseResult
 from scripts.evaluate_semantic_check import (
+    by_category,
     load_labels,
     load_results,
     load_subset,
@@ -67,7 +69,7 @@ def _result(polarity: str) -> SemanticParseResult:
     )
 
 
-def _write_labels(path: Path, wrong: bool) -> Path:
+def _write_labels(path: Path, wrong: bool, polarity_only: bool = False) -> Path:
     with path.open("w", encoding="utf-8", newline="") as file:
         writer = csv.DictWriter(file, fieldnames=COLUMNS)
         writer.writeheader()
@@ -76,7 +78,7 @@ def _write_labels(path: Path, wrong: bool) -> Path:
                 "document_id": "doc-1",
                 "assertion_id": "0",
                 "predicate_ok": "yes",
-                "arguments_ok": "no" if wrong else "yes",
+                "arguments_ok": "no" if wrong and not polarity_only else "yes",
                 "type_ok": "yes",
                 "error_category": "S01" if wrong else "",
             }
@@ -98,14 +100,43 @@ def test_labels_mark_wrong_assertions_and_codes(tmp_path: Path) -> None:
 
 def test_report_counts_a_correct_flag(tmp_path: Path) -> None:
     results = load_results(_write_results(tmp_path / "r.jsonl", "positive"))
-    labels = load_labels(_write_labels(tmp_path / "labels.csv", wrong=True))
-    text = report(results, labels, ["text"], None)
-    assert (
-        "| text | 1 | 100% (21%-100%) | 100% (21%-100%) | 100% (21%-100%) | 100% (21%-100%) |"
-        in text
+    labels = load_labels(
+        _write_labels(tmp_path / "labels.csv", wrong=True, polarity_only=True)
     )
-    assert "| polarity | 1 | 100% (21%-100%) | 100% (21%-100%) |" in text
+    text = report(results, labels, ["text"], None)
+    assert "| text | 1 | 0% (0%-79%) | - | 100% (21%-100%) | 100% (21%-100%) |" in text
+    assert (
+        "| polarity | 1 | 0% (0%-79%) | 100% (21%-100%) | 1 "
+        "| 100% (21%-100%) | 100% |"
+    ) in text
     assert "hand-checked" not in text
+
+
+def test_polarity_category_own_code_metrics_and_random_rate() -> None:
+    key = ("doc-1", 0)
+    findings = {key: [SimpleNamespace(category="polarity")]}
+    labels = {key: {"wrong": False, "codes": {"S01"}, "any_error": True}}
+    assert by_category({key}, findings, labels) == [
+        [
+            "polarity",
+            1,
+            "0% (0%-79%)",
+            "100% (21%-100%)",
+            1,
+            "100% (21%-100%)",
+            "100%",
+        ]
+    ]
+
+
+def test_report_prints_wilson_ranges(tmp_path: Path) -> None:
+    results = load_results(_write_results(tmp_path / "r.jsonl", "positive"))
+    labels = load_labels(
+        _write_labels(tmp_path / "labels.csv", wrong=True, polarity_only=True)
+    )
+    text = report(results, labels, ["text"], None)
+    assert "100% (21%-100%)" in text
+    assert "0% (0%-79%)" in text
 
 
 def test_report_counts_a_missed_error(tmp_path: Path) -> None:
@@ -133,5 +164,5 @@ def test_report_rejects_labels_without_a_parse_result(tmp_path: Path) -> None:
 
 
 def test_run_rejects_an_empty_results_file() -> None:
-    with pytest.raises(ValueError, match="no assertions"):
+    with pytest.raises(ValueError, match="The results file has no assertions to check"):
         run("text", {})
