@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from copy import deepcopy
 from itertools import repeat
 from typing import Any
 from unittest.mock import MagicMock
@@ -293,11 +294,239 @@ def test_corrections_keep_routed_prompt_and_pair_latest_json_with_errors(run_dis
         errors, previous = details.split("\n\nPrevious JSON:\n")
         assert json.loads(previous) == failed
         feedback.append(errors)
-    assert "assertions.0.confidence" in feedback[0]
-    assert "less than or equal to 1" in feedback[0]
-    assert "event_id" not in feedback[0]
+    assert feedback == [
+        "assertions[0].confidence (Event): Input should be less than or equal to 1, got 9",
+        "assertions[0].arguments[0] 'event_id' (Event): expected Event, got Entity 'e1'",
+    ]
+
+
+def _correction_feedback(source, candidate):
+    """Capture feedback and verify that it accompanies the untouched candidate."""
+    parser, backend = _teacher([json.dumps(candidate), json.dumps(target(source))])
+    parser.parse(source)
+    initial, correction = (p for p, _ in backend.calls)
+    assert correction.startswith(initial + "\n\n## VALIDATION CORRECTION\n")
+    feedback, previous = correction.split("Validation errors:\n")[1].split(
+        "\n\nPrevious JSON:\n"
+    )
+    assert json.loads(previous) == candidate
+    assert "errors.pydantic.dev" not in feedback
+    assert "input_value=" not in feedback
+    return feedback
+
+
+def test_later_assertion_identifies_the_wrong_location_after_repairs():
+    source = "Mira owns a car."
+    candidate = _has_payload(source)
+    candidate["entities"][0]["mention"]["text"] = "MIRA"
+    candidate["entities"].append(
+        {"id": "e2", "entity_type": "Event", "mention": {"text": "owns"}}
+    )
+    candidate["assertions"].append(
+        {
+            "predicate": "LocatedIn",
+            "arguments": [
+                {"entity_id": "car", "role": "entity"},
+                {"entity_id": "e2", "role": " LOCATION "},
+            ],
+            "confidence": 0.9,
+            "evidence": [{"text": source}],
+        }
+    )
+    assert _correction_feedback(source, candidate) == (
+        "assertions[1].arguments[1] 'location' (LocatedIn): expected Entity, got Event 'e2'"
+    )
+
+
+def test_type_feedback_preserves_all_allowed_types():
+    source = "Mira owns a car."
+    candidate = _has_payload(source)
+    candidate["entities"][1]["entity_type"] = "Clause"
+    assertion = candidate["assertions"][0]
+    assertion["predicate"] = "Requires"
+    assertion["arguments"][0]["role"] = "entity_or_process"
+    assertion["arguments"][1]["role"] = "requirement"
+    assert _correction_feedback(source, candidate) == (
+        "assertions[0].arguments[1] 'requirement' (Requires): expected Entity|Event, got Clause 'car'"
+    )
+
+
+@pytest.mark.parametrize(
+    "field, value, expected",
+    [
+        (
+            "predicate",
+            "Invented",
+            "assertions[0].predicate: Unknown semantic predicate: 'Invented'",
+        ),
+        ("arguments", [], "assertions[0].arguments: Event requires 1 arguments, got 0"),
+        (
+            "arguments",
+            [{"entity_id": "e1", "role": "wrong"}],
+            "assertions[0].arguments[0].role: Event requires argument roles ['event_id'], got ['wrong']",
+        ),
+        (
+            "arguments",
+            [{"entity_id": "missing", "role": "event_id"}],
+            "assertions[0].arguments[0].entity_id (Event): Role 'event_id' refers to unknown entity or rule variable 'missing'. Use a declared ID.",
+        ),
+        (
+            "evidence",
+            [{"text": "Mira", "occurrence": 1}],
+            "assertions[0].evidence[0] (Event): Quote 'Mira' occurrence 1 is not in the source text",
+        ),
+        (
+            "evidence",
+            [],
+            "assertions[0].evidence (Event): List should have at least 1 item after validation, not 0",
+        ),
+    ],
+)
+def test_assertion_feedback_identifies_the_field(field, value, expected):
+    source = "Mira left."
+    candidate = target(source)
+    candidate["assertions"][0][field] = value
+    assert _correction_feedback(source, candidate) == expected
+
+
+@pytest.mark.parametrize(
+    "fields, expected",
+    [
+        ({"content": ""}, "content"),
+        ({"evidence": [{"text": "Mira left."}]}, "evidence"),
+        (
+            {
+                "symbolic_content": {
+                    "predicate": "Evaluation",
+                    "relation": "leave",
+                    "fallback": True,
+                }
+            },
+            "symbolic_content (Evaluation)",
+        ),
+        ({"content": "Event", "evidence": [{"text": "Mira left."}]}, "content"),
+    ],
+)
+def test_explicit_entity_feedback_locates_first_forbidden_field(fields, expected):
+    source = "Mira left."
+    candidate = target(source)
+    candidate["entities"][0].update(fields)
+    assert _correction_feedback(source, candidate) == (
+        f"entities[0].{expected}: Explicit entities cannot contain implicit "
+        "content, evidence, or symbolic_content"
+    )
+
+
+def test_normalization_feedback_uses_original_argument_index():
+    source = "Mira left."
+    candidate = target(source)
+    candidate["assertions"][0]["arguments"] = [None, {"entity_id": "e1", "role": " "}]
     assert (
-        feedback[1] == "Event argument 'event_id' must be Event, got 'Entity' for 'e1'"
+        _correction_feedback(source, candidate)
+        == "assertions[0].arguments[1].role cannot be empty"
+    )
+
+
+def test_missing_entity_mention_and_unknown_catalog_type_have_field_paths():
+    source = "Mira left."
+    candidate = target(source)
+    del candidate["entities"][0]["mention"]
+    assert _correction_feedback(source, candidate) == (
+        "entities[0].mention: Explicit entities require a source mention"
+    )
+    candidate = target(source)
+    candidate["entities"][0]["entity_type"] = "Person"
+    assert _correction_feedback(source, candidate).startswith(
+        "entities[0].entity_type: Entity 'e1' uses unknown type 'Person'"
+    )
+
+
+def test_malformed_field_cannot_replace_its_parent_predicate_in_feedback():
+    source = "Mira left."
+    candidate = target(source)
+    candidate["assertions"][0]["confidence"] = {"predicate": "Unrelated"}
+    feedback = _correction_feedback(source, candidate)
+    assert feedback.startswith("assertions[0].confidence (Event):")
+    assert "Unrelated" not in feedback
+    assert feedback.endswith("got dict")
+
+
+def test_structured_errors_keep_their_own_fields_and_missing_values():
+    source = "Mira left."
+    candidate = target(source)
+    candidate["entities"][0]["mention"]["occurrence"] = -1
+    assertion = candidate["assertions"][0]
+    del assertion["confidence"]
+    del assertion["arguments"][0]["role"]
+    assertion["evidence"][0]["text"] = 12
+    assert _correction_feedback(source, candidate).splitlines() == [
+        "entities[0].mention.occurrence: Input should be greater than or equal to 0, got -1",
+        "assertions[0].arguments[0].role (Event): Field required",
+        "assertions[0].confidence (Event): Field required",
+        "assertions[0].evidence[0].text (Event): Input should be a valid string, got 12",
+    ]
+
+
+@pytest.mark.parametrize("field", ["antecedents", "consequents"])
+def test_rule_type_error_keeps_its_original_position_after_deduplication(field):
+    source = "If Mira is red, Mira is nice."
+    candidate = _specific_rule_payload(source, duplicate_antecedent=True)
+    rule = candidate["rules"][0]
+    literal = deepcopy(rule[field][0])
+    literal["arguments"][1]["entity_id"] = "event"
+    rule[field].append(literal)
+    candidate["entities"].append(
+        {"id": "event", "entity_type": "Event", "mention": {"text": "Mira"}}
+    )
+    assert _correction_feedback(source, candidate) == (
+        f"rules[0].{field}[1].arguments[1] 'property' (PropertyOf): expected Entity, got Event 'event'"
+    )
+
+
+def test_deduplication_omits_shifted_standalone_index():
+    source = "If Mira is red, Mira is nice."
+    candidate = _specific_rule_payload(source, duplicate_antecedent=True)
+    candidate["assertions"].append(
+        dict(candidate["assertions"][0], predicate="Invented")
+    )
+    assert _correction_feedback(source, candidate) == (
+        "assertions.predicate: Unknown semantic predicate: 'Invented'"
+    )
+
+
+def test_rule_variable_type_is_checked_in_its_own_scope():
+    source = "If Mira is red, Mira is nice."
+    candidate = _specific_rule_payload(source)
+    rule = candidate["rules"][0]
+    rule.update(scope="universal", variables=[{"id": "$x", "entity_type": "Event"}])
+    rule["consequents"][0]["arguments"][0]["entity_id"] = "$x"
+    assert _correction_feedback(source, candidate) == (
+        "rules[0].consequents[0].arguments[0] 'entity' (PropertyOf): expected Entity, got Event '$x'"
+    )
+    rule["variables"][0]["entity_type"] = "InvalidType"
+    assert _correction_feedback(source, candidate).startswith(
+        "rules[0].variables[0].entity_type: Variable '$x' uses unknown type 'InvalidType'"
+    )
+
+
+def test_symbolic_content_type_error_identifies_its_own_argument():
+    source = "Mira left."
+    candidate = target(source)
+    candidate["entities"].append(
+        {
+            "id": "expected",
+            "entity_type": "Proposition",
+            "origin": "implicit",
+            "content": "Mira stays.",
+            "evidence": [{"text": source}],
+            "symbolic_content": {
+                "predicate": "Event",
+                "arguments": [{"entity_id": "expected", "role": "event_id"}],
+            },
+        }
+    )
+    assert _correction_feedback(source, candidate) == (
+        "entities[1].symbolic_content.arguments[0] 'event_id' (Event): expected Event, got Proposition 'expected'"
     )
 
 

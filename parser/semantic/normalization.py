@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from copy import deepcopy
 from typing import Any
 
@@ -100,46 +100,41 @@ def normalize_extraction_payload(
         for alias, canonical in (aliases or {}).items()
     }
 
-    for entity in _dicts(normalized.get("entities")):
-        _apply(entity, "id", lambda value: _normalize_name(value, "entity id"))
-        _apply(
-            entity,
-            "kind",
-            lambda value: _canonical_name(value, "kind", canonical_names),
-        )
+    for index, entity in _dicts(normalized.get("entities")):
+        path = f"entities[{index}]"
+        _apply_name(entity, "id", path)
+        _apply_name(entity, "kind", path, canonical_names)
         _apply(entity, "entity_type", str.strip)
 
-    for assertion in _dicts(normalized.get("assertions")):
-        _normalize_assertion_payload(assertion, canonical_names)
+    for index, assertion in _dicts(normalized.get("assertions")):
+        _normalize_assertion_payload(assertion, canonical_names, f"assertions[{index}]")
 
-    for rule in _dicts(normalized.get("rules")):
+    for index, rule in _dicts(normalized.get("rules")):
         _apply(rule, "scope", _normalize_enum)
-        for variable in _dicts(rule.get("variables")):
-            _apply(variable, "id", lambda value: _normalize_name(value, "variable"))
+        for slot, variable in _dicts(rule.get("variables")):
+            path = f"rules[{index}].variables[{slot}]"
+            _apply_name(variable, "id", path)
             _apply(variable, "entity_type", str.strip)
-        for part in [
-            *_dicts(rule.get("antecedents")),
-            *_dicts(rule.get("consequents")),
-        ]:
-            _normalize_assertion_payload(part, canonical_names)
+        for field in ("antecedents", "consequents"):
+            for slot, part in _dicts(rule.get(field)):
+                _normalize_assertion_payload(
+                    part, canonical_names, f"rules[{index}].{field}[{slot}]"
+                )
 
     return normalized
 
 
 def _normalize_assertion_payload(
-    assertion: dict[str, Any], canonical_names: Mapping[str, str]
+    assertion: dict[str, Any], canonical_names: Mapping[str, str], path: str
 ) -> None:
     """Normalize one raw assertion in place; its evidence quotes are left exact."""
     _apply(assertion, "predicate", str.strip)
-    _apply(
-        assertion,
-        "relation",
-        lambda value: _canonical_name(value, "relation", canonical_names),
-    )
+    _apply_name(assertion, "relation", path, canonical_names)
 
-    for argument in _dicts(assertion.get("arguments")):
-        _apply(argument, "entity_id", lambda value: _normalize_name(value, "entity id"))
-        _apply(argument, "role", lambda value: _normalize_name(value, "role"))
+    for index, argument in _dicts(assertion.get("arguments")):
+        slot = f"{path}.arguments[{index}]"
+        _apply_name(argument, "entity_id", slot)
+        _apply_name(argument, "role", slot)
 
     for name in ("polarity", "factuality", "modality"):
         _apply(assertion, name, _normalize_enum)
@@ -147,8 +142,12 @@ def _normalize_assertion_payload(
     alternatives = assertion.get("alternatives")
     if isinstance(alternatives, list):
         assertion["alternatives"] = [
-            _normalize_phrase(item, "alternative") if isinstance(item, str) else item
-            for item in alternatives
+            (
+                _normalize_phrase(item, f"{path}.alternatives[{index}]")
+                if isinstance(item, str)
+                else item
+            )
+            for index, item in enumerate(alternatives)
         ]
 
 
@@ -164,10 +163,17 @@ def _normalize_name(value: str, field: str) -> str:
     return name
 
 
-def _canonical_name(value: str, field: str, canonical_names: Mapping[str, str]) -> str:
-    """Normalize a kind or relation, then replace it by its alias target."""
-    name = _normalize_name(value, field)
-    return canonical_names.get(name, name)
+def _apply_name(
+    record: dict[str, Any],
+    key: str,
+    path: str,
+    canonical_names: Mapping[str, str] | None = None,
+) -> None:
+    """Normalize a name with its field path and apply aliases where allowed."""
+    value = record.get(key)
+    if isinstance(value, str):
+        name = _normalize_name(value, f"{path}.{key}")
+        record[key] = canonical_names.get(name, name) if canonical_names else name
 
 
 def _normalize_enum(value: str) -> str:
@@ -182,11 +188,12 @@ def _apply(record: dict[str, Any], key: str, normalize: Callable[[str], str]) ->
         record[key] = normalize(value)
 
 
-def _dicts(value: Any) -> list[dict[str, Any]]:
-    """Return the dictionaries of a list, or nothing for any other value."""
-    if not isinstance(value, list):
-        return []
-    return [item for item in value if isinstance(item, dict)]
+def _dicts(value: Any) -> Iterator[tuple[int, dict[str, Any]]]:
+    """Keep original indices when skipping malformed entries for schema validation."""
+    if isinstance(value, list):
+        for index, item in enumerate(value):
+            if isinstance(item, dict):
+                yield index, item
 
 
 def _normalize_phrase(value: str, field: str) -> str:

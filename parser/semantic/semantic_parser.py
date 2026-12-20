@@ -15,6 +15,7 @@ import sys
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from reprlib import repr as short_repr
 from typing import Any, Final
 
 import torch
@@ -76,13 +77,86 @@ _EXPLETIVE_IT_RELATIONS: Final = frozenset(
 )
 
 
-def _iter_all_assertions(result: SemanticParseResult) -> Iterator[SemanticAssertion]:
-    """Yield standalone assertions and the parts of every rule."""
-    yield from result.extraction.assertions
+def _candidate_location(
+    candidate: dict[str, Any], location: tuple[str | int, ...]
+) -> str:
+    """Render a field path with its enclosing assertion or symbolic predicate."""
+    path = ""
+    node: Any = candidate
+    predicate = None
+    for position, key in enumerate(location):
+        if isinstance(key, int):
+            path += f"[{key}]"
+            node = (
+                node[key] if isinstance(node, list) and 0 <= key < len(node) else None
+            )
+        else:
+            if key.isidentifier():
+                path = f"{path}.{key}" if path else key
+            else:
+                path += f"[{key!r}]"
+            node = node.get(key) if isinstance(node, dict) else None
+        is_literal = key == "symbolic_content" or (
+            isinstance(key, int)
+            and position > 0
+            and location[position - 1] in {"assertions", "antecedents", "consequents"}
+        )
+        if (
+            is_literal
+            and isinstance(node, dict)
+            and isinstance(node.get("predicate"), str)
+        ):
+            predicate = node["predicate"].strip()
+    if predicate:
+        path += f" ({predicate})"
+    return path or "extraction"
 
-    for rule in result.extraction.rules:
-        yield from rule.antecedents
-        yield from rule.consequents
+
+def _validation_feedback(error: Exception, candidate: dict[str, Any]) -> str:
+    """Render schema locations against the failed JSON without echoing entire objects."""
+    if not isinstance(error, ValidationError):
+        return str(error)
+
+    lines = []
+    for problem in error.errors(include_url=False, include_context=False):
+        location = problem["loc"]
+        if error.title == SemanticParseResult.__name__ and location[:1] == (
+            "extraction",
+        ):
+            location = location[1:]
+        path = _candidate_location(candidate, location)
+        message = problem["msg"].removeprefix("Value error, ")
+        if problem["type"] not in {"missing", "value_error", "too_short", "too_long"}:
+            value = problem["input"]
+            actual = (
+                type(value).__name__
+                if isinstance(value, dict | list)
+                else short_repr(value)
+            )
+            message += f", got {actual}"
+        lines.append(f"{path}: {message}")
+    return "\n".join(lines)
+
+
+def _standalone_assertions(
+    result: SemanticParseResult,
+) -> Iterator[tuple[str, SemanticAssertion]]:
+    """Omit indices after rule deduplication because remaining assertions may have shifted."""
+    pruned = any(
+        repair.kind == "rule_duplicate" for repair in result.provenance.repairs
+    )
+    for index, assertion in enumerate(result.extraction.assertions):
+        yield "assertions" if pruned else f"assertions[{index}]", assertion
+
+
+def _iter_all_assertions(
+    result: SemanticParseResult,
+) -> Iterator[tuple[str, SemanticAssertion]]:
+    """Yield standalone assertions and rule literals in validation order."""
+    yield from _standalone_assertions(result)
+    for index, rule in enumerate(result.extraction.rules):
+        for field, slot, literal in rule.located_literals():
+            yield f"rules[{index}].{field}[{slot}]", literal
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,7 +286,7 @@ class _BaseSemanticParser:
         """
         repaired = result.model_copy(deep=True)
         repairs: list[SemanticRepair] = []
-        for assertion in _iter_all_assertions(repaired):
+        for _, assertion in _iter_all_assertions(repaired):
             if assertion.predicate == "Evaluation":
                 if not assertion.fallback:
                     repairs.append(
@@ -289,7 +363,7 @@ class _BaseSemanticParser:
                 pronouns[entity_id] == "it" and part.relation in _EXPLETIVE_IT_RELATIONS
             )
 
-        for rule in extraction.rules:
+        for index, rule in enumerate(extraction.rules):
             if rule.scope != "universal":
                 continue
             parts = [*rule.antecedents, *rule.consequents]
@@ -305,7 +379,7 @@ class _BaseSemanticParser:
                 continue
             if len(rule.variables) != 1:
                 raise SemanticParseError(
-                    f"Pronoun entities {used} inside a universal rule with "
+                    f"rules[{index}]: Pronoun entities {used} inside a universal rule with "
                     f"{len(rule.variables)} variables cannot be resolved"
                 )
             variable = rule.variables[0].id
@@ -323,7 +397,7 @@ class _BaseSemanticParser:
         kept = sorted(
             {
                 argument.entity_id
-                for part in _iter_all_assertions(repaired)
+                for _, part in _iter_all_assertions(repaired)
                 for argument in part.arguments
                 if binds(part, argument.entity_id)
             }
@@ -345,24 +419,30 @@ class _BaseSemanticParser:
         fallback to false, leave relation empty, and keep its confidence
         inside the catalog's confidence range.
         """
-        for assertion in _iter_all_assertions(result):
+        for path, assertion in _iter_all_assertions(result):
             predicate = assertion.predicate
             if predicate == "Evaluation":
                 if not assertion.fallback:
-                    raise SemanticParseError("Evaluation must have fallback=true")
+                    raise SemanticParseError(
+                        f"{path}.fallback: Evaluation must have fallback=true"
+                    )
                 continue
             if predicate not in self._catalog.relations:
-                raise SemanticParseError(f"Unknown semantic predicate: {predicate!r}")
+                raise SemanticParseError(
+                    f"{path}.predicate: Unknown semantic predicate: {predicate!r}"
+                )
             if assertion.fallback:
                 raise SemanticParseError(
-                    f"{predicate} is a catalog predicate, so fallback must be false"
+                    f"{path}.fallback: {predicate} is a catalog predicate, so fallback must be false"
                 )
             if assertion.relation is not None:
-                raise SemanticParseError(f"{predicate} should have relation=null")
+                raise SemanticParseError(
+                    f"{path}.relation: {predicate} should have relation=null"
+                )
             lower, upper = self._catalog.relations[predicate].confidence_range
             if not lower <= assertion.confidence <= upper:
                 raise SemanticParseError(
-                    f"{predicate} confidence {assertion.confidence} is outside "
+                    f"{path}.confidence: {predicate} confidence {assertion.confidence} is outside "
                     f"the catalog range [{lower}, {upper}]"
                 )
         return result
@@ -377,23 +457,27 @@ class _BaseSemanticParser:
         """
         extraction = result.extraction
         entity_types = {entity.id: entity.entity_type for entity in extraction.entities}
-        for entity_id, entity_type in entity_types.items():
-            self._require_catalog_type(entity_type, f"Entity {entity_id!r}")
+        for index, entity in enumerate(extraction.entities):
+            self._require_catalog_type(
+                entity.entity_type,
+                f"entities[{index}].entity_type: Entity {entity.id!r}",
+            )
 
-        for assertion in extraction.assertions:
-            self._validate_signature(assertion, entity_types)
-        for entity in extraction.entities:
+        for path, assertion in _standalone_assertions(result):
+            self._validate_signature(assertion, entity_types, path)
+        for index, entity in enumerate(extraction.entities):
             symbolic = entity.symbolic_content
 
             if symbolic is None:
                 continue
 
+            path = f"entities[{index}].symbolic_content"
             if (
                 symbolic.predicate != "Evaluation"
                 and symbolic.predicate not in self._catalog.relations
             ):
                 raise SemanticParseError(
-                    f"Implicit proposition {entity.id!r} uses "
+                    f"{path}.predicate: Implicit proposition {entity.id!r} uses "
                     f"unknown predicate {symbolic.predicate!r}"
                 )
 
@@ -410,19 +494,19 @@ class _BaseSemanticParser:
                 alternatives=[],
             )
 
-            self._validate_signature(
-                symbolic_assertion,
-                entity_types,
-            )
-        for rule in extraction.rules:
+            self._validate_signature(symbolic_assertion, entity_types, path)
+        for index, rule in enumerate(extraction.rules):
             rule_types = dict(entity_types)
-            for variable in rule.variables:
+            for slot, variable in enumerate(rule.variables):
                 self._require_catalog_type(
-                    variable.entity_type, f"Variable {variable.id!r}"
+                    variable.entity_type,
+                    f"rules[{index}].variables[{slot}].entity_type: Variable {variable.id!r}",
                 )
                 rule_types[variable.id] = variable.entity_type
-            for part in [*rule.antecedents, *rule.consequents]:
-                self._validate_signature(part, rule_types)
+            for field, slot, part in rule.located_literals():
+                self._validate_signature(
+                    part, rule_types, f"rules[{index}].{field}[{slot}]"
+                )
 
         return result
 
@@ -435,7 +519,7 @@ class _BaseSemanticParser:
             )
 
     def _validate_signature(
-        self, assertion: SemanticAssertion, types: Mapping[str, str]
+        self, assertion: SemanticAssertion, types: Mapping[str, str], path: str
     ) -> None:
         """Check one catalog assertion against its relation signature."""
         if assertion.predicate == "Evaluation":
@@ -444,25 +528,27 @@ class _BaseSemanticParser:
         relation = self._catalog.relations[assertion.predicate]
         if len(assertion.arguments) != relation.arity:
             raise SemanticParseError(
-                f"{assertion.predicate} requires {relation.arity} arguments, "
+                f"{path}.arguments: {assertion.predicate} requires {relation.arity} arguments, "
                 f"got {len(assertion.arguments)}"
             )
 
         expected_roles = [spec.name for spec in relation.arguments]
         actual_roles = [argument.role for argument in assertion.arguments]
-        if actual_roles != expected_roles:
-            raise SemanticParseError(
-                f"{assertion.predicate} requires argument roles "
-                f"{expected_roles!r}, got {actual_roles!r}"
-            )
+        for index, role in enumerate(actual_roles):
+            if role != expected_roles[index]:
+                raise SemanticParseError(
+                    f"{path}.arguments[{index}].role: {assertion.predicate} requires argument roles "
+                    f"{expected_roles!r}, got {actual_roles!r}"
+                )
 
-        for argument, spec in zip(assertion.arguments, relation.arguments, strict=True):
+        for index, (argument, spec) in enumerate(
+            zip(assertion.arguments, relation.arguments, strict=True)
+        ):
             actual = types[argument.entity_id]
             if actual not in spec.allowed_types:
                 raise SemanticParseError(
-                    f"{assertion.predicate} argument {spec.name!r} must be "
-                    f"{'|'.join(spec.allowed_types)}, got {actual!r} "
-                    f"for {argument.entity_id!r}"
+                    f"{path}.arguments[{index}] {spec.name!r} ({assertion.predicate}): "
+                    f"expected {'|'.join(spec.allowed_types)}, got {actual} {argument.entity_id!r}"
                 )
 
     def _build_extraction_output_schema(self) -> dict[str, Any]:
@@ -886,7 +972,7 @@ class ReferenceSemanticParser(_BaseSemanticParser):
             + "Return the complete corrected SemanticExtraction "
             "JSON only.\n\n"
             + "Validation errors:\n"
-            + str(validation_error)
+            + _validation_feedback(validation_error, payload)
             + "\n\nPrevious JSON:\n"
             + json.dumps(payload, ensure_ascii=False, indent=2)
         )
@@ -998,11 +1084,12 @@ class ReferenceSemanticParser(_BaseSemanticParser):
                     ValidationError,
                 ) as error:
                     if corrections == self.max_corrections:
+                        feedback = _validation_feedback(error, payload)
                         if corrections == 0:
-                            raise
+                            raise SemanticParseError(feedback) from error
                         raise SemanticParseError(
                             f"Extraction failed (corrections attempted: {corrections}). "
-                            f"{error}"
+                            f"{feedback}"
                         ) from error
 
                     payload = self.repair_extraction_payload(
