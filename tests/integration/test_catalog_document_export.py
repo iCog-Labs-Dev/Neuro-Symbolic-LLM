@@ -14,7 +14,13 @@ from hybrid_miner.contracts.semantic_document import SemanticDocument
 
 from parser.ontology.catalog import load_ontology_catalog
 from parser.semantic import catalog_document_cli, cli, model_config
-from parser.semantic.backends import CallableBackend, OutputTruncatedError
+from parser.semantic.backends import (
+    AnthropicBackend,
+    CallableBackend,
+    OpenAICompatibleBackend,
+    OutputTruncatedError,
+    TransformersBackend,
+)
 from parser.semantic.catalog_document_export import export_catalog_documents
 from parser.semantic.catalog_student import validate_catalog_student_pair
 from parser.semantic.schema import SEMANTIC_CONTRACT_VERSION, SemanticParseResult
@@ -62,12 +68,14 @@ def _parser(
     catalog=None,
     model_name="teacher-model",
     semantic_checker=None,
+    semantic_checker_id=None,
     **config,
 ):
     config.setdefault("enable_routing", False)
     return ReferenceSemanticParser(
         backend=CallableBackend(generate, provider_name="test-provider"),
         semantic_checker=semantic_checker,
+        semantic_checker_id=semantic_checker_id,
         config=SemanticParserConfig(
             model_name=model_name,
             **config,
@@ -1327,7 +1335,7 @@ def test_checker_failure_keeps_completed_export_progress(tmp_path):
             raise ConnectionError("checker unavailable")
         return []
 
-    parser = _parser(semantic_checker=checker)
+    parser = _parser(semantic_checker=checker, semantic_checker_id="review-v1")
     with pytest.raises(ConnectionError, match="checker unavailable"):
         export_catalog_documents(parser, input_path=source, **options)
     result = export_catalog_documents(parser, input_path=source, resume=True, **options)
@@ -1478,7 +1486,7 @@ def test_semantic_only_improvement_is_not_a_structural_rescue(tmp_path):
         return [finding] if result.extraction.assertions[0].confidence > 0.8 else []
 
     result = export_catalog_documents(
-        _parser(generate, semantic_checker=checker),
+        _parser(generate, semantic_checker=checker, semantic_checker_id="review-v1"),
         input_path=source,
         **_outputs(tmp_path, "run"),
     )
@@ -1486,3 +1494,240 @@ def test_semantic_only_improvement_is_not_a_structural_rescue(tmp_path):
     (row,) = _rows(result.output_path)
     assert row["extraction"]["assertions"][0]["confidence"] == 0.8
     assert row["provenance"]["repairs"] == []
+
+
+def _resume_options(tmp_path, replay):
+    options = _outputs(tmp_path, "run")
+    if replay:
+        options["retry_rejected"] = _failed_export(tmp_path, "One.", "Two.")
+    else:
+        options["input_path"] = tmp_path / "source.txt"
+        options["input_path"].write_text("One.\nTwo.", encoding="utf-8")
+    return options
+
+
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize(
+    "setting,initial,changed",
+    [
+        ("_max_tokens", 256, 512),
+        ("_add_special_tokens", False, True),
+        ("_max_output_tokens", 256, 512),
+    ],
+)
+def test_resume_requires_matching_provider_controls(
+    tmp_path, monkeypatch, replay, setting, initial, changed
+):
+    options = _resume_options(tmp_path, replay)
+    generate, calls = _scripted_responses(
+        target("One."), ConnectionError("offline"), target("Two.")
+    )
+
+    def teacher(value):
+        if setting == "_max_tokens":
+            backend = AnthropicBackend(client=object(), max_tokens=value)
+        elif setting == "_add_special_tokens":
+            backend = TransformersBackend(
+                tokenizer=object(), model=object(), add_special_tokens=value
+            )
+        else:
+            backend = OpenAICompatibleBackend(client=object(), max_output_tokens=value)
+        monkeypatch.setattr(backend, "generate", generate)
+        return ReferenceSemanticParser(
+            backend=backend,
+            config=SemanticParserConfig(model_name="test", enable_routing=False),
+        )
+
+    with pytest.raises(ModelGenerationError, match="ConnectionError"):
+        export_catalog_documents(teacher(initial), **options)
+    checkpoint = tmp_path / "run.jsonl.checkpoint.json"
+    snapshot = checkpoint.read_bytes()
+    settings = json.loads(snapshot)["identity"]["generation_settings"]
+    ordinary = {
+        "_max_output_tokens",
+        "_max_new_tokens",
+        "_think",
+        "_temperature",
+        "_seed",
+        "_num_ctx",
+    }
+    assert set(settings) == ordinary | {setting}
+    assert settings[setting] == initial
+    if initial is False:
+        assert settings[setting] is False
+    with pytest.raises(ValueError, match="checkpoint"):
+        export_catalog_documents(teacher(changed), **options, resume=True)
+    assert checkpoint.read_bytes() == snapshot and len(calls) == 2
+    if setting in ("_max_tokens", "_add_special_tokens"):
+        historical = json.loads(snapshot)
+        del historical["identity"]["generation_settings"][setting]
+        checkpoint.write_text(json.dumps(historical), encoding="utf-8")
+        with pytest.raises(ValueError, match="checkpoint"):
+            export_catalog_documents(teacher(initial), **options, resume=True)
+        assert len(calls) == 2
+        checkpoint.write_bytes(snapshot)
+    result = export_catalog_documents(teacher(initial), **options, resume=True)
+    assert result.accepted == 2 and result.rescued == (2 if replay else 0)
+    assert len(calls) == 3
+    assert [r["document"]["source_text"] for r in _rows(result.output_path)] == [
+        "One.",
+        "Two.",
+    ]
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_null_provider_controls_match_missing_settings(tmp_path, monkeypatch, replay):
+    options = _resume_options(tmp_path, replay)
+    generate, calls = _scripted_responses(
+        ConnectionError("offline"), target("One."), target("Two.")
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(CallableBackend, "_max_tokens", None, raising=False)
+        patch.setattr(CallableBackend, "_add_special_tokens", None, raising=False)
+        with pytest.raises(ModelGenerationError):
+            export_catalog_documents(_parser(generate), **options)
+    checkpoint = tmp_path / "run.jsonl.checkpoint.json"
+    state = json.loads(checkpoint.read_bytes())
+    settings = state["identity"]["generation_settings"]
+    assert (
+        len(settings) == 6
+        and "_max_tokens" not in settings
+        and "_add_special_tokens" not in settings
+    )
+    settings.update(_max_tokens=None, _add_special_tokens=None)
+    checkpoint.write_text(json.dumps(state), encoding="utf-8")
+    result = export_catalog_documents(_parser(generate), **options, resume=True)
+    assert result.accepted == 2 and len(calls) == 3
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("routing", [False, True])
+def test_normal_resume_checks_routing_and_accepted_prompt_versions(
+    tmp_path, routing, legacy
+):
+    options = _resume_options(tmp_path, False)
+    route = [{"run_discourse": True}] if routing else []
+    generate, calls = _scripted_responses(
+        *route, target("One."), ConnectionError("offline"), *route, target("Two.")
+    )
+    parser = _parser(generate, enable_routing=routing)
+    with pytest.raises(ModelGenerationError):
+        export_catalog_documents(parser, **options)
+    checkpoint = tmp_path / "run.jsonl.checkpoint.json"
+    state = json.loads(checkpoint.read_bytes())
+    identity = state["identity"]
+    assert identity["enable_routing"] is routing
+    assert identity["ontology_versions"] == parser.ontology_versions
+    assert "semantic_checker_id" not in identity
+    if legacy:
+        for key in ("enable_routing", "ontology_versions", "route_prompt_versions"):
+            del identity[key]
+        checkpoint.write_text(json.dumps(state), encoding="utf-8")
+    with pytest.raises(ValueError, match="checkpoint"):
+        export_catalog_documents(
+            _parser(generate, enable_routing=not routing), **options, resume=True
+        )
+    assert len(calls) == 2 + len(route)
+    result = export_catalog_documents(parser, **options, resume=True)
+    assert result.accepted == 2 and len(calls) == 3 + 2 * len(route)
+    assert [r["document"]["source_text"] for r in _rows(result.output_path)] == [
+        "One.",
+        "Two.",
+    ]
+
+
+def test_historical_unknown_route_with_rejections_refuses_continuation(tmp_path):
+    options = _resume_options(tmp_path, False)
+    generate, calls = _scripted_responses([], ConnectionError("offline"))
+    parser = _parser(generate)
+    with pytest.raises(ModelGenerationError):
+        export_catalog_documents(parser, **options)
+    checkpoint = tmp_path / "run.jsonl.checkpoint.json"
+    state = json.loads(checkpoint.read_bytes())
+    for key in ("enable_routing", "ontology_versions", "route_prompt_versions"):
+        del state["identity"][key]
+    checkpoint.write_text(json.dumps(state), encoding="utf-8")
+    with pytest.raises(ValueError, match="routing"):
+        export_catalog_documents(parser, **options, resume=True)
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_resume_checks_prompt_and_ontology_without_rerouting_replay(
+    tmp_path, monkeypatch, replay
+):
+    from parser.semantic import semantic_parser
+
+    options = _resume_options(tmp_path, replay)
+    generate, calls = _scripted_responses(
+        ConnectionError("offline"), target("One."), target("Two.")
+    )
+    parser = _parser(generate, enable_routing=True)
+    with pytest.raises(ModelGenerationError):
+        export_catalog_documents(parser, **options)
+    catalog = load_ontology_catalog()
+    changed = replace(catalog, versions=(*catalog.versions, "discourse-v2"))
+    with pytest.raises(ValueError, match="checkpoint"):
+        export_catalog_documents(
+            _parser(generate, enable_routing=True, catalog=changed),
+            **options,
+            resume=True,
+        )
+    for function in ("build_router_prompt", "build_routed_extraction_prompt"):
+        original = getattr(semantic_parser, function)
+
+        def updated(*args, build=original, **kwargs):
+            return replace(build(*args, **kwargs), version="changed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(semantic_parser, function, updated)
+            with pytest.raises(ValueError, match="checkpoint"):
+                export_catalog_documents(parser, **options, resume=True)
+    assert len(calls) == 1
+    if replay:
+        result = export_catalog_documents(
+            _parser(generate, enable_routing=False), **options, resume=True
+        )
+        assert result.accepted == 2 and len(calls) == 3
+        assert all("## VALIDATION CORRECTION" in prompt for prompt in calls)
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_semantic_checker_identity_is_stable_across_resume(tmp_path, replay):
+    options = _resume_options(tmp_path, replay)
+    generate, calls = _scripted_responses(
+        target("One."), ConnectionError("offline"), target("Two.")
+    )
+
+    def teacher(identifier):
+        return _parser(
+            generate, semantic_checker=lambda result: [], semantic_checker_id=identifier
+        )
+
+    with pytest.raises(ValueError, match="semantic_checker_id"):
+        export_catalog_documents(teacher(None), **options)
+    assert not calls
+    with pytest.raises(ModelGenerationError):
+        export_catalog_documents(teacher("external-v1"), **options)
+    for incompatible in (teacher("external-v2"), _parser(generate)):
+        with pytest.raises(ValueError, match="checkpoint"):
+            export_catalog_documents(incompatible, **options, resume=True)
+    assert len(calls) == 2
+    result = export_catalog_documents(teacher("external-v1"), **options, resume=True)
+    assert result.accepted == 2 and len(calls) == 3
+
+
+def test_disabled_checker_has_no_export_identity(tmp_path):
+    options = _resume_options(tmp_path, False)
+    generate, calls = _scripted_responses(
+        ConnectionError("offline"), target("One."), target("Two.")
+    )
+    parser = _parser(
+        generate, semantic_checker=lambda _: pytest.fail("disabled"), max_corrections=0
+    )
+    with pytest.raises(ModelGenerationError):
+        export_catalog_documents(parser, **options)
+    result = export_catalog_documents(
+        _parser(generate, max_corrections=0), **options, resume=True
+    )
+    assert result.accepted == 2 and len(calls) == 3

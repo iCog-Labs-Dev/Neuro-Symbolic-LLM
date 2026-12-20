@@ -999,9 +999,13 @@ class ReferenceSemanticParser(_BaseSemanticParser):
         model_revision: str | None = None,
         require_structured_output: bool = False,
         semantic_checker: SemanticChecker | None = None,
+        semantic_checker_id: str | None = None,
         meaning_checker: SemanticChecker | None = None,
     ):
-        """Optionally consume external semantic findings from a checker callable."""
+        """Consume optional external findings. For export, supply a stable checker ID
+        that changes whenever the checker's behavior or settings change.
+        """
+        self.semantic_checker_id = semantic_checker_id
         if semantic_checker is not None and meaning_checker is not None:
             raise ValueError("Supply only one semantic checker")
         self.semantic_checker = (
@@ -1014,6 +1018,24 @@ class ReferenceSemanticParser(_BaseSemanticParser):
             model_revision=model_revision,
             require_structured_output=require_structured_output,
         )
+
+    @property
+    def enable_routing(self) -> bool:
+        return self._config.enable_routing
+
+    def export_prompt_versions(self, *, replay: bool) -> list[str]:
+        """List possible prompt identities, including saved routes during replay."""
+        general = self.prompt_version
+        versions = [general] if replay or not self.enable_routing else []
+        if replay or self.enable_routing:
+            router = build_router_prompt("prompt identity").version
+            versions.append(f"{router}|{general}")
+            if any(r.ontology == "discourse" for r in self._catalog.relations.values()):
+                discourse = build_routed_extraction_prompt(
+                    "prompt identity", catalog=self._catalog, run_discourse=True
+                ).version
+                versions.append(f"{router}|{discourse}")
+        return versions
 
     def generate_extraction_payload(
         self,

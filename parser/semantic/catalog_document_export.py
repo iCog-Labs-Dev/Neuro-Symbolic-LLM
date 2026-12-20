@@ -27,6 +27,7 @@ from parser.semantic.semantic_parser import (
 
 _SOURCE_FIELDS = frozenset({"document_id", "corpus_id", "source_text"})
 _ANNOTATION_FIELDS = ("source_dataset", "source_domain")
+_OPTIONAL_SETTINGS = ("_max_tokens", "_add_special_tokens")
 _IDENTIFIER = re.compile(r"^[^\s]+$")
 
 
@@ -304,6 +305,21 @@ def export_catalog_documents(
                 raise FileExistsError(f"Output already exists: {path}")
             if not path.is_file():
                 raise ValueError(f"Expected a regular export artifact: {path}")
+    generation_settings = {
+        name: getattr(parser._backend, name, None)
+        for name in (
+            "_max_output_tokens",
+            "_max_new_tokens",
+            "_think",
+            "_temperature",
+            "_seed",
+            "_num_ctx",
+        )
+    }
+    for name in _OPTIONAL_SETTINGS:
+        value = getattr(parser._backend, name, None)
+        if value is not None:
+            generation_settings[name] = value
     identity = {
         "source_sha256": _file_digest(source),
         "source_path": str(source.resolve()),
@@ -312,17 +328,9 @@ def export_catalog_documents(
         "provider": parser.provider_name,
         "prompt_version": parser.prompt_version,
         "model_revision": getattr(parser, "_model_revision", None),
-        "generation_settings": {
-            name: getattr(parser._backend, name, None)
-            for name in (
-                "_max_output_tokens",
-                "_max_new_tokens",
-                "_think",
-                "_temperature",
-                "_seed",
-                "_num_ctx",
-            )
-        },
+        "generation_settings": generation_settings,
+        "ontology_versions": parser.ontology_versions,
+        "route_prompt_versions": parser.export_prompt_versions(replay=replay),
         "corpus_id": corpus_id,
         "include_metta": include_metta,
         "asserted_only": asserted_only,
@@ -331,11 +339,18 @@ def export_catalog_documents(
     if replay or parser.max_corrections != 1:
         identity["max_corrections"] = parser.max_corrections
     if replay:
-        identity.update(
-            mode="retry_rejected",
-            ontology_versions=parser.ontology_versions,
-            require_structured_output=parser.require_structured_output,
-        )
+        identity["mode"] = "retry_rejected"
+    else:
+        identity["enable_routing"] = parser.enable_routing
+    if replay or parser.require_structured_output:
+        identity["require_structured_output"] = parser.require_structured_output
+    if parser.max_corrections and parser.semantic_checker is not None:
+        checker_id = parser.semantic_checker_id
+        if not isinstance(checker_id, str) or not checker_id.strip():
+            raise ValueError(
+                "Export with an active semantic checker requires a stable semantic_checker_id"
+            )
+        identity["semantic_checker_id"] = checker_id
     state: dict[str, Any] = {
         "identity": identity,
         "line_number": 0,
@@ -347,10 +362,8 @@ def export_catalog_documents(
     }
     if resume:
         state = json.loads(checkpoint.read_text(encoding="utf-8"))
-        if not isinstance(state, dict) or state.get("identity") != identity:
-            raise ValueError(
-                "Export checkpoint does not match source, outputs, model, or prompt"
-            )
+        if not isinstance(state, dict) or not isinstance(state.get("identity"), dict):
+            raise ValueError("Invalid export checkpoint identity")
         if not isinstance(state.get("files"), dict) or set(state["files"]) != set(
             outputs
         ):
@@ -364,6 +377,7 @@ def export_catalog_documents(
             raise ValueError("Export checkpoint has invalid counters")
         if state["accepted"] + state["rejected"] != state["line_number"]:
             raise ValueError("Export checkpoint has inconsistent counters")
+        _check_resume_identity(state, identity)
         # A missing counter stays unknown if older accepted rows lack provenance.
         if "rescued" not in state and not state["accepted"]:
             state["rescued"] = 0
@@ -534,6 +548,30 @@ def export_catalog_documents(
     )
 
 
+def _check_resume_identity(state: dict[str, Any], expected: dict[str, Any]) -> None:
+    """Compare settings, deferring legacy route checks to the saved document prefix."""
+    saved = state["identity"]
+    settings = saved.get("generation_settings")
+    if isinstance(settings, dict):
+        for name in _OPTIONAL_SETTINGS:
+            if settings.get(name) is None:
+                settings.pop(name, None)
+    if "route_prompt_versions" not in saved:
+        # Legacy accepted rows can prove their routes during prefix verification.
+        # Rejected rows may have no prompt identity at all.
+        if state["rejected"] and not state["complete"]:
+            raise ValueError(
+                "Export checkpoint cannot establish prior routing settings"
+            )
+        for key in ("route_prompt_versions", "enable_routing", "ontology_versions"):
+            if key in expected:
+                saved.setdefault(key, expected[key])
+    if saved != expected:
+        raise ValueError(
+            "Export checkpoint does not match input, outputs, or parser settings"
+        )
+
+
 def _file_digest(
     path: Path, limit: int | None = None, *, documents: dict[str, Any] | None = None
 ) -> str:
@@ -550,12 +588,23 @@ def _file_digest(
                 if not chunk.endswith(b"\n"):
                     raise ValueError("Export checkpoint ends inside a document")
                 try:
-                    repairs = json.loads(chunk)["provenance"]["repairs"]
+                    provenance = json.loads(chunk)["provenance"]
+                    prompt_version = provenance["prompt_version"]
+                    ontology_versions = provenance["ontology_versions"]
+                    repairs = provenance["repairs"]
                     rescued += any(
                         note["kind"] == "model_correction" for note in repairs
                     )
                 except (ValueError, KeyError, TypeError) as error:
                     raise ValueError("Invalid export checkpoint document") from error
+                identity = documents["identity"]
+                if (
+                    prompt_version not in identity["route_prompt_versions"]
+                    or ontology_versions != identity["ontology_versions"]
+                ):
+                    raise ValueError(
+                        "Export checkpoint document route or ontology differs"
+                    )
                 accepted += 1
             if not chunk:
                 raise ValueError(f"Incomplete artifact: {path}")
