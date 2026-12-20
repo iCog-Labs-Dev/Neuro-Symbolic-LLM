@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import Any
 
 from parser.semantic.schema import SemanticParseResult
 
@@ -113,17 +114,17 @@ def _render(assertion, entities) -> str:
     return " ".join(words[:1] + [name.lower().replace("_", " ")] + words[1:])
 
 
-_NLI = None
+DEFAULT_NLI_MODEL = "cross-encoder/nli-deberta-v3-xsmall"
+_NLI_MODELS: dict[str, Any] = {}
 
 
-def _default_nli(pairs: list[tuple[str, str]]):
+def _default_nli(pairs: list[tuple[str, str]], model_name: str = DEFAULT_NLI_MODEL):
     """Score (evidence, assertion) pairs: [contradiction, entailment, neutral]."""
-    global _NLI
-    if _NLI is None:
+    if model_name not in _NLI_MODELS:
         from sentence_transformers import CrossEncoder
 
-        _NLI = CrossEncoder("cross-encoder/nli-deberta-v3-xsmall")
-    return _NLI.predict(pairs)
+        _NLI_MODELS[model_name] = CrossEncoder(model_name)
+    return _NLI_MODELS[model_name].predict(pairs)
 
 
 def check_nli(
@@ -177,7 +178,7 @@ class SemanticCheckSettings:
     """Which checks to run, and which model the nli check uses."""
 
     methods: tuple[str, ...] = ()
-    nli_model: str = "cross-encoder/nli-deberta-v3-xsmall"
+    nli_model: str = DEFAULT_NLI_MODEL
 
     def __post_init__(self) -> None:
         for method in self.methods:
