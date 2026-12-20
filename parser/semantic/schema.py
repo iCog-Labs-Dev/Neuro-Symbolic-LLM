@@ -15,6 +15,7 @@ hybrid-miner's SemanticDocument.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from reprlib import repr as short_repr
 from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -27,6 +28,9 @@ _NO_WHITESPACE = r"^\S+$"
 _NOT_BLANK = r"\S"
 
 
+_FieldIssue = tuple[tuple[str | int, ...], object, str]
+
+
 class SemanticSchemaModel(BaseModel):
     """Base model shared by every structured semantic value."""
 
@@ -36,6 +40,10 @@ class SemanticSchemaModel(BaseModel):
         self, location: tuple[str | int, ...], value: object, message: str
     ) -> ValidationError:
         """Attach a cross-field failure to its location within this model."""
+        return self._field_errors([(location, value, message)])
+
+    def _field_errors(self, errors: list[_FieldIssue]) -> ValidationError:
+        """Keep separate field locations when reporting related failures together."""
         return ValidationError.from_exception_data(
             type(self).__name__,
             [
@@ -45,6 +53,7 @@ class SemanticSchemaModel(BaseModel):
                     "input": value,
                     "ctx": {"error": ValueError(message)},
                 }
+                for location, value, message in errors
             ],
         )
 
@@ -55,13 +64,26 @@ class SemanticSchemaModel(BaseModel):
 class SourceQuote(SemanticSchemaModel):
     """Exact words from the source text, located by occurrence number.
 
-    The model copies the words; SemanticParseResult.locate computes the
-    character offsets. ``occurrence`` selects which copy is meant when the
-    same words appear more than once (0 is the first).
+    The model copies the words. ``occurrence`` selects which copy to locate
+    when the same words appear more than once (0 is the first).
     """
 
     text: str = Field(pattern=_NOT_BLANK)
     occurrence: int = Field(default=0, ge=0)
+
+    def locate(self, source: str) -> tuple[int, int]:
+        """Return the half-open offsets of this occurrence in the source."""
+        start = -1
+
+        for _ in range(self.occurrence + 1):
+            start = source.find(self.text, start + 1)
+            if start == -1:
+                raise ValueError(
+                    f"Quote {short_repr(self.text)} occurrence {self.occurrence} "
+                    "is not in the source text"
+                )
+
+        return start, start + len(self.text)
 
 
 # ── Model output ─────────────────────────────────────────────────────────────
@@ -332,7 +354,7 @@ class SemanticRule(SemanticSchemaModel):
                 raise self._field_error(
                     ("variables", index, "id"),
                     variable.id,
-                    f"Rule variable IDs must be unique, got duplicate {variable.id!r}",
+                    f"Rule variable IDs must be unique, got duplicate {short_repr(variable.id)}",
                 )
             variable_ids.add(variable.id)
 
@@ -372,54 +394,63 @@ class SemanticExtraction(SemanticSchemaModel):
                 raise self._field_error(
                     ("entities", index, "id"),
                     entity.id,
-                    f"Entity IDs must be unique, got duplicate {entity.id!r}",
+                    f"Entity IDs must be unique, got duplicate {short_repr(entity.id)}",
                 )
             known.add(entity.id)
 
+        errors: list[_FieldIssue] = []
+        reported: set[str] = set()
+
+        def check_arguments(
+            arguments: list[SemanticArgument],
+            allowed: set[str],
+            path: tuple[str | int, ...],
+            proposition: str | None = None,
+        ) -> None:
+            """Report the first location of each missing ID in this scope."""
+            for slot, argument in enumerate(arguments):
+                identifier = argument.entity_id
+                if identifier in allowed or identifier in reported:
+                    continue
+                reported.add(identifier)
+                role = short_repr(argument.role)
+                if proposition is None:
+                    message = (
+                        f"Role {role} refers to unknown entity or rule variable "
+                        f"{short_repr(identifier)}. Use a declared ID."
+                    )
+                else:
+                    message = (
+                        f"Implicit proposition {short_repr(proposition)} references unknown entity "
+                        f"{short_repr(identifier)} for role {role}"
+                    )
+                errors.append(
+                    ((*path, "arguments", slot, "entity_id"), identifier, message)
+                )
+
         for index, entity in enumerate(self.entities):
             if entity.symbolic_content is not None:
-                for slot, argument in enumerate(entity.symbolic_content.arguments):
-                    if argument.entity_id not in known:
-                        raise self._field_error(
-                            (
-                                "entities",
-                                index,
-                                "symbolic_content",
-                                "arguments",
-                                slot,
-                                "entity_id",
-                            ),
-                            argument.entity_id,
-                            f"Implicit proposition {entity.id!r} references unknown entity "
-                            f"{argument.entity_id!r} for role {argument.role!r}",
-                        )
+                check_arguments(
+                    entity.symbolic_content.arguments,
+                    known,
+                    ("entities", index, "symbolic_content"),
+                    entity.id,
+                )
         for index, assertion in enumerate(self.assertions):
-            self._require_known_arguments(assertion, known, ("assertions", index))
+            check_arguments(assertion.arguments, known, ("assertions", index))
 
         for index, rule in enumerate(self.rules):
+            # A variable is local to its own rule, even when other rules reuse its name.
+            reported.clear()
             allowed = known | {variable.id for variable in rule.variables}
             for field, slot, literal in rule.located_literals():
-                self._require_known_arguments(
-                    literal, allowed, ("rules", index, field, slot)
+                check_arguments(
+                    literal.arguments, allowed, ("rules", index, field, slot)
                 )
 
+        if errors:
+            raise self._field_errors(errors)
         return self
-
-    def _require_known_arguments(
-        self,
-        assertion: SemanticAssertion,
-        allowed: set[str],
-        path: tuple[str | int, ...],
-    ) -> None:
-        """Reject the first reference outside the assertion's scope."""
-        for index, argument in enumerate(assertion.arguments):
-            if argument.entity_id not in allowed:
-                raise self._field_error(
-                    (*path, "arguments", index, "entity_id"),
-                    argument.entity_id,
-                    f"Role {argument.role!r} refers to unknown entity or rule variable "
-                    f"{argument.entity_id!r}. Use a declared ID.",
-                )
 
 
 class DiscourseExtraction(SemanticSchemaModel):
@@ -532,18 +563,7 @@ class SemanticParseResult(SemanticSchemaModel):
     def locate(self, quote: SourceQuote) -> tuple[int, int]:
         """Return the half-open character offsets of a quote in the source text."""
 
-        source = self.document.source_text
-        start = -1
-
-        for _ in range(quote.occurrence + 1):
-            start = source.find(quote.text, start + 1)
-            if start == -1:
-                raise ValueError(
-                    f"Quote {quote.text!r} occurrence {quote.occurrence} "
-                    "is not in the source text"
-                )
-
-        return start, start + len(quote.text)
+        return quote.locate(self.document.source_text)
 
     @model_validator(mode="after")
     def validate_quotes(self) -> SemanticParseResult:

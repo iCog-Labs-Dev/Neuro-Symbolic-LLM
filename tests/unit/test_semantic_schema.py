@@ -507,10 +507,11 @@ def test_locates_repeated_source_quotes_by_occurrence():
 
     result = SemanticParseResult.model_validate(data)
 
-    assert result.locate(result.extraction.assertions[0].evidence[0]) == (
-        9,
-        13,
-    )
+    quote = result.extraction.assertions[0].evidence[0]
+    assert result.locate(quote) == (9, 13)
+    assert quote.locate(result.document.source_text) == (9, 13)
+    with pytest.raises(ValueError, match="occurrence 1 is not in the source text"):
+        quote.locate("Mira")
 
 
 def test_rejects_source_quotes_that_do_not_resolve():

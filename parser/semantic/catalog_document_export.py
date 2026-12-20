@@ -130,7 +130,9 @@ def _read_rejection(
             "replay_reason": "Invalid rejection record",
         }, None
 
-    kind = row.setdefault("kind", "unknown")
+    if row.get("kind") is None:
+        row["kind"] = "unknown"
+    kind = row["kind"]
     if kind not in ("validation", "malformed_correction"):
         row.setdefault(
             "replay_reason", f"No replayable candidate for rejection kind {kind!r}"
@@ -253,7 +255,12 @@ def export_catalog_documents(
     resume: bool = False,
     progress_every: int = 100,
 ) -> ExportResult:
-    """Export one source or replay saved failures, checkpointing both modes."""
+    """Export one source or replay saved failures, checkpointing both modes.
+
+    Use distinct, new output paths. Resume requires matching settings and
+    unchanged input and output prefixes. A prior acceptance cannot establish
+    which route produced a rejection lacking prompt and ontology metadata.
+    """
     import sys
 
     if not isinstance(parser, ReferenceSemanticParser):

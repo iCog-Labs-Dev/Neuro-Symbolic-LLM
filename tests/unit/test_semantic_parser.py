@@ -1264,3 +1264,81 @@ def test_structural_notes_survive_semantic_selection_and_replay(choose):
         {"kind": "content_dropped", "detail": "assertions 2 -> 1, entities 2 -> 1"},
         {"kind": "model_correction", "detail": "accepted after 1 correction"},
     ]
+
+
+def test_unknown_references_are_grouped_per_candidate_and_scope():
+    text = "If Mira is red, Mira is nice."
+    valid = _specific_rule_payload(text)
+    rule = valid["rules"][0]
+    rule.update(scope="universal", variables=[{"id": "$x", "entity_type": "Entity"}])
+    rule["antecedents"][0]["arguments"][0]["entity_id"] = "$x"
+    rule["consequents"][0]["arguments"][0]["entity_id"] = "$x"
+    first = deepcopy(valid)
+    assertion = deepcopy(first["rules"][0]["antecedents"][0])
+    assertion["arguments"][1]["entity_id"] = "missing"
+    first["assertions"] = [assertion, assertion]
+    second = deepcopy(valid)
+    rule = second["rules"][0]
+    rule["antecedents"][0]["arguments"][1]["entity_id"] = "$shade"
+    rule["consequents"][0]["arguments"][0]["entity_id"] = "$shade"
+    rule["consequents"][0]["arguments"][1]["entity_id"] = "quality"
+    second["rules"].append(_specific_rule_payload(text)["rules"][0])
+    second["rules"][1]["antecedents"][0]["arguments"][0]["entity_id"] = "$x"
+    teacher, backend = _teacher(
+        [json.dumps(c) for c in (first, second, valid)], max_corrections=2
+    )
+    accepted = teacher.parse(text)
+    assert accepted.extraction.rules[0].variables[0].id == "$x"
+    _, (prompt1, _), (prompt2, _) = backend.calls
+    for prompt, candidate, expected in [
+        (
+            prompt1,
+            first,
+            [
+                ("assertions[0].arguments[0]", "entity", "$x"),
+                ("assertions[0].arguments[1]", "property", "missing"),
+            ],
+        ),
+        (
+            prompt2,
+            second,
+            [
+                ("rules[0].antecedents[0].arguments[1]", "property", "$shade"),
+                ("rules[0].consequents[0].arguments[1]", "property", "quality"),
+                ("rules[1].antecedents[0].arguments[0]", "entity", "$x"),
+            ],
+        ),
+    ]:
+        errors, previous = prompt.split("Validation errors:\n")[1].split(
+            "\n\nPrevious JSON:\n"
+        )
+        assert json.loads(previous) == candidate
+        assert errors.splitlines() == [
+            f"{path}.entity_id (PropertyOf): Role {role!r} refers to unknown entity or rule variable {identifier!r}. Use a declared ID."
+            for path, role, identifier in expected
+        ]
+
+
+@pytest.mark.parametrize("field", ["mention", "predicate", "entity_id", "role"])
+def test_long_model_values_are_abbreviated_only_in_feedback(field):
+    candidate = target("One.")
+    value = "prefix" + "x" * 4096 + "suffix"
+    assertion = candidate["assertions"][0]
+    if field == "mention":
+        candidate["entities"][0]["mention"]["text"] = value
+        path = "entities[0].mention"
+    elif field == "predicate":
+        assertion[field] = value
+        path = "assertions[0].predicate"
+    else:
+        assertion["arguments"][0][field] = value
+        path = f"assertions[0].arguments[0].{field}"
+    feedback = _correction_feedback("One.", candidate)
+    assert feedback.startswith(path)
+    assert "prefix" in feedback and "suffix" in feedback and "..." in feedback
+    assert value not in feedback
+    teacher, _ = _teacher(json.dumps(candidate), max_corrections=0)
+    with pytest.raises(SemanticParseError) as caught:
+        teacher.parse("One.")
+    assert caught.value.correction.failed_json == candidate
+    assert caught.value.correction.errors == [feedback]

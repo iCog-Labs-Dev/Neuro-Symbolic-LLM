@@ -199,7 +199,7 @@ def _candidate_location(
         ):
             predicate = node["predicate"].strip()
     if predicate:
-        path += f" ({predicate})"
+        path += f" ({short_repr(predicate)[1:-1]})"
     return path or "extraction"
 
 
@@ -520,7 +520,7 @@ class _BaseSemanticParser:
                 continue
             if predicate not in self._catalog.relations:
                 raise SemanticParseError(
-                    f"{path}.predicate: Unknown semantic predicate: {predicate!r}"
+                    f"{path}.predicate: Unknown semantic predicate: {short_repr(predicate)}"
                 )
             if assertion.fallback:
                 raise SemanticParseError(
@@ -551,7 +551,7 @@ class _BaseSemanticParser:
         for index, entity in enumerate(extraction.entities):
             self._require_catalog_type(
                 entity.entity_type,
-                f"entities[{index}].entity_type: Entity {entity.id!r}",
+                f"entities[{index}].entity_type: Entity {short_repr(entity.id)}",
             )
 
         for path, assertion in _standalone_assertions(result):
@@ -568,8 +568,8 @@ class _BaseSemanticParser:
                 and symbolic.predicate not in self._catalog.relations
             ):
                 raise SemanticParseError(
-                    f"{path}.predicate: Implicit proposition {entity.id!r} uses "
-                    f"unknown predicate {symbolic.predicate!r}"
+                    f"{path}.predicate: Implicit proposition {short_repr(entity.id)} uses "
+                    f"unknown predicate {short_repr(symbolic.predicate)}"
                 )
 
             symbolic_assertion = SemanticAssertion(
@@ -591,7 +591,7 @@ class _BaseSemanticParser:
             for slot, variable in enumerate(rule.variables):
                 self._require_catalog_type(
                     variable.entity_type,
-                    f"rules[{index}].variables[{slot}].entity_type: Variable {variable.id!r}",
+                    f"rules[{index}].variables[{slot}].entity_type: Variable {short_repr(variable.id)}",
                 )
                 rule_types[variable.id] = variable.entity_type
             for field, slot, part in rule.located_literals():
@@ -605,7 +605,7 @@ class _BaseSemanticParser:
         """Reject a type the active catalog does not declare."""
         if entity_type not in self._catalog.types:
             raise SemanticParseError(
-                f"{owner} uses unknown type {entity_type!r}; "
+                f"{owner} uses unknown type {short_repr(entity_type)}; "
                 f"allowed types are {sorted(self._catalog.types)}"
             )
 
@@ -629,7 +629,7 @@ class _BaseSemanticParser:
             if role != expected_roles[index]:
                 raise SemanticParseError(
                     f"{path}.arguments[{index}].role: {assertion.predicate} requires argument roles "
-                    f"{expected_roles!r}, got {actual_roles!r}"
+                    f"{expected_roles!r}, got {short_repr(actual_roles)}"
                 )
 
         for index, (argument, spec) in enumerate(
@@ -639,7 +639,7 @@ class _BaseSemanticParser:
             if actual not in spec.allowed_types:
                 raise SemanticParseError(
                     f"{path}.arguments[{index}] {spec.name!r} ({assertion.predicate}): "
-                    f"expected {'|'.join(spec.allowed_types)}, got {actual} {argument.entity_id!r}"
+                    f"expected {'|'.join(spec.allowed_types)}, got {actual} {short_repr(argument.entity_id)}"
                 )
 
     def _build_extraction_output_schema(self) -> dict[str, Any]:
@@ -1353,7 +1353,10 @@ class ReferenceSemanticParser(_BaseSemanticParser):
     def retry_rejected(
         self, state: CorrectionState, *, aliases: Mapping[str, str] | None = None
     ) -> SemanticParseResult:
-        """Try up to max_corrections corrections, retaining the last failure on error."""
+        """Try up to max_corrections calls with the latest failed JSON and errors.
+
+        On exhaustion, raise SemanticParseError carrying the last decoded candidate.
+        """
         prefix = f"Document {state.document.document_id!r}: "
         for _ in range(self.max_corrections):
             attempts = state.attempts + 1

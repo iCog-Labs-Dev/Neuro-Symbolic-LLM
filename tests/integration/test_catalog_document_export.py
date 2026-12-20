@@ -4,6 +4,7 @@
 
 import json
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -86,24 +87,11 @@ def _parser(
 
 @pytest.fixture(autouse=True)
 def disable_routing_for_export_tests(monkeypatch):
-    """Keep export tests focused on exporting, not router generation."""
-
-    original_builder = catalog_document_cli.build_reference_semantic_parser
-
-    def build_parser(*args, **kwargs):
-        parser = original_builder(*args, **kwargs)
-
-        parser._config = replace(
-            parser._config,
-            enable_routing=False,
-        )
-
-        return parser
-
+    """Build CLI teachers without routing unless a test supplies its own parser."""
     monkeypatch.setattr(
-        catalog_document_cli,
-        "build_reference_semantic_parser",
-        build_parser,
+        model_config,
+        "SemanticParserConfig",
+        partial(SemanticParserConfig, enable_routing=False),
     )
 
 
@@ -879,6 +867,7 @@ def test_replay_quarantines_corrupt_state_and_carries_other_kinds(tmp_path):
     legacy = {"line_number": 11, "raw_line": "raw", "error": "earlier failure"}
     other = [
         legacy,
+        dict(valid, kind=None),
         *[
             dict(legacy, kind=kind)
             for kind in ("routing", "initial_response", "parse_error", "other")
@@ -920,6 +909,7 @@ def test_replay_quarantines_corrupt_state_and_carries_other_kinds(tmp_path):
     assert [row["kind"] for row in rows] == [
         "invalid_rejection",
         "unknown",
+        "unknown",
         "routing",
         "initial_response",
         "parse_error",
@@ -929,6 +919,7 @@ def test_replay_quarantines_corrupt_state_and_carries_other_kinds(tmp_path):
     ]
     assert all(row["replay_reason"] for row in rows)
     assert rows[0]["raw_line"] == "bad JSON"
+    assert dict(valid, kind="unknown").items() <= rows[2].items()
     assert all(rows[-1][key] == value for key, value in old.items())
     assert mixed.read_bytes() == before
     calls = []
@@ -956,6 +947,19 @@ def test_replay_requires_exactly_one_input(command, capsys):
     help_text = " ".join(capsys.readouterr().out.split())
     assert "without repeating routing or extraction" in help_text
     assert "interrupted export or replay" in help_text
+    parser = (
+        cli.build_argument_parser()
+        if command
+        else catalog_document_cli.build_argument_parser()
+    )
+    options = parser.parse_args(
+        [*args, "--input", "input.txt", "--output", "out.jsonl"]
+    )
+    assert options.progress_every == 5
+    assert (
+        f"checkpoint/report interval (default: {options.progress_every} records)"
+        in help_text
+    )
     for inputs in ([], ["--input", "input.txt", "--retry-rejected", "errors.jsonl"]):
         with pytest.raises(SystemExit) as error:
             main([*args, *inputs, "--output", "out.jsonl"])
@@ -1731,3 +1735,58 @@ def test_disabled_checker_has_no_export_identity(tmp_path):
         _parser(generate, max_corrections=0), **options, resume=True
     )
     assert result.accepted == 2 and len(calls) == 3
+
+
+def test_historical_mixed_prefix_cannot_prove_rejected_document_route(tmp_path):
+    source = tmp_path / "mixed.txt"
+    source.write_text("One.\nTwo.\nThree.", encoding="utf-8")
+    generate, calls = _scripted_responses(
+        target("One."), [], ConnectionError("offline"), target("Three.")
+    )
+    parser = _parser(generate)
+    options = dict(input_path=source, **_outputs(tmp_path, "run"))
+    with pytest.raises(ModelGenerationError, match="ConnectionError"):
+        export_catalog_documents(parser, **options)
+    checkpoint = tmp_path / "run.jsonl.checkpoint.json"
+    current = checkpoint.read_bytes()
+    state = json.loads(current)
+    assert (state["accepted"], state["rejected"]) == (1, 1)
+    for key in ("enable_routing", "ontology_versions", "route_prompt_versions"):
+        del state["identity"][key]
+    checkpoint.write_text(json.dumps(state), encoding="utf-8")
+    prefix = {p: p.read_bytes() for p in tmp_path.iterdir()}
+    with pytest.raises(ValueError, match="cannot establish prior routing"):
+        export_catalog_documents(parser, **options, resume=True)
+    assert len(calls) == 3 and prefix == {p: p.read_bytes() for p in tmp_path.iterdir()}
+    checkpoint.write_bytes(current)
+    run = export_catalog_documents(parser, **options, resume=True)
+    assert len(calls) == 4 and (run.accepted, run.rejected) == (2, 1)
+    assert [r["document"]["source_text"] for r in _rows(run.output_path)] == [
+        "One.",
+        "Three.",
+    ]
+    assert [r["raw_line"] for r in _rows(run.rejected_path)] == ["Two."]
+
+
+def test_legacy_resume_checks_ontology_even_when_general_prompt_matches(tmp_path):
+    options = _resume_options(tmp_path, False)
+    generate, calls = _scripted_responses(
+        target("One."), ConnectionError("offline"), target("Two.")
+    )
+    parser = _parser(generate)
+    with pytest.raises(ModelGenerationError, match="ConnectionError"):
+        export_catalog_documents(parser, **options)
+    checkpoint = tmp_path / "run.jsonl.checkpoint.json"
+    state = json.loads(checkpoint.read_bytes())
+    for key in ("enable_routing", "ontology_versions", "route_prompt_versions"):
+        del state["identity"][key]
+    checkpoint.write_text(json.dumps(state), encoding="utf-8")
+    catalog = load_ontology_catalog()
+    changed = replace(catalog, versions=(*catalog.versions, "discourse-v2"))
+    other = _parser(generate, catalog=changed)
+    assert other.prompt_version == parser.prompt_version
+    with pytest.raises(ValueError, match="route or ontology differs"):
+        export_catalog_documents(other, **options, resume=True)
+    assert len(calls) == 2
+    result = export_catalog_documents(parser, **options, resume=True)
+    assert len(calls) == 3 and result.accepted == 2
