@@ -1,5 +1,6 @@
 """Tests for the semantic-check evaluation script."""
 
+import argparse
 import csv
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,7 +8,9 @@ from types import SimpleNamespace
 import pytest
 
 from parser.semantic.schema import SemanticParseResult
+from parser.semantic.semantic_check import SemanticChecker
 from scripts.evaluate_semantic_check import (
+    _semantic_method,
     by_category,
     load_labels,
     load_results,
@@ -166,3 +169,30 @@ def test_report_rejects_labels_without_a_parse_result(tmp_path: Path) -> None:
 def test_run_rejects_an_empty_results_file() -> None:
     with pytest.raises(ValueError, match="The results file has no assertions to check"):
         run("text", {})
+
+
+def test_run_combines_text_and_nli(monkeypatch) -> None:
+    calls = []
+    monkeypatch.setattr(
+        SemanticChecker,
+        "ensure_available",
+        lambda self: calls.append("available"),
+    )
+    monkeypatch.setattr(
+        SemanticChecker,
+        "_predict",
+        lambda self, pairs: [[0.9, 0.05, 0.05]],
+    )
+    findings, _ = run("text+nli", {"doc-1": _result("positive")})
+    assert calls == ["available"]
+    assert {
+        finding.category for findings in findings.values() for finding in findings
+    } == {
+        "polarity",
+        "contradicted",
+    }
+
+
+def test_semantic_method_rejects_an_invalid_method() -> None:
+    with pytest.raises(argparse.ArgumentTypeError, match="Unknown semantic check"):
+        _semantic_method("txt")

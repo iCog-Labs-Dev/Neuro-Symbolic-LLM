@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from parser.semantic.schema import SemanticParseResult
-from parser.semantic.semantic_check import check_meaning
+from parser.semantic.semantic_check import SemanticChecker, SemanticCheckSettings
 
 # Label codes that each finding category is meant to catch.
 OWN_CODES = {
@@ -49,6 +49,7 @@ CODES = [
 
 
 def load_results(path: Path) -> dict[str, SemanticParseResult]:
+    """Load parse results keyed by document ID."""
     results = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         if line.strip():
@@ -58,6 +59,7 @@ def load_results(path: Path) -> dict[str, SemanticParseResult]:
 
 
 def load_labels(path: Path) -> dict[tuple[str, int], dict]:
+    """Load annotation labels keyed by document and assertion IDs."""
     labels = {}
     with path.open(encoding="utf-8", newline="") as file:
         for row in csv.DictReader(file):
@@ -72,6 +74,7 @@ def load_labels(path: Path) -> dict[tuple[str, int], dict]:
 
 
 def load_subset(path: Path) -> set[tuple[str, int]]:
+    """Load the hand-checked document and assertion IDs."""
     with path.open(encoding="utf-8", newline="") as file:
         return {
             (row["document_id"], int(row["assertion_id"]))
@@ -80,10 +83,12 @@ def load_subset(path: Path) -> set[tuple[str, int]]:
 
 
 def rate(part: int, whole: int) -> str:
+    """Format a fraction as a percentage or a dash when empty."""
     return f"{part / whole:.0%}" if whole else "-"
 
 
 def table(header: list[str], rows: list[list]) -> str:
+    """Format a header and rows as a Markdown table."""
     lines = ["| " + " | ".join(header) + " |", "|" + " --- |" * len(header)]
     lines += ["| " + " | ".join(str(cell) for cell in row) + " |" for row in rows]
     return "\n".join(lines)
@@ -95,13 +100,15 @@ def run(method: str, results: dict[str, SemanticParseResult]):
     count = sum(len(r.extraction.assertions) for r in documents)
     if not count:
         raise ValueError("The results file has no assertions to check")
+    checker = SemanticChecker(SemanticCheckSettings.from_text(method))
     started = time.perf_counter()
-    check_meaning(documents[0], method)  # the first call also loads the model
+    checker.ensure_available()
+    checker.check(documents[0])
     first = time.perf_counter() - started
     started = time.perf_counter()
     findings: dict[tuple[str, int], list] = {}
     for result in documents:
-        for finding in check_meaning(result, method):
+        for finding in checker.check(result):
             assertion_index = finding.assertion_index
             if assertion_index is None:
                 continue
@@ -131,6 +138,7 @@ def interval(part: int, whole: int) -> str:
 
 
 def overall(keys: set, findings: dict, labels: dict) -> list:
+    """Compute overall flagged, wrong, and any-error metrics."""
     flagged = {k for k in keys if k in findings}
     wrong = {k for k in keys if labels[k]["wrong"]}
     anyerr = {k for k in keys if labels[k]["any_error"]}
@@ -144,6 +152,7 @@ def overall(keys: set, findings: dict, labels: dict) -> list:
 
 
 def by_category(keys: set, findings: dict, labels: dict) -> list[list]:
+    """Compute metrics for each finding category."""
     rows = []
     for category in sorted({f.category for fs in findings.values() for f in fs}):
         own_codes = OWN_CODES.get(category, set())
@@ -168,6 +177,7 @@ def by_category(keys: set, findings: dict, labels: dict) -> list[list]:
 
 
 def by_code(keys: set, findings_by_method: dict, labels: dict) -> list[list]:
+    """Compute recall by label code for each method."""
     rows = []
     for code in CODES:
         gold = {k for k in keys if code in labels[k]["codes"]}
@@ -179,6 +189,7 @@ def by_code(keys: set, findings_by_method: dict, labels: dict) -> list[list]:
 
 
 def report(results: dict, labels: dict, methods: list[str], subset: set | None) -> str:
+    """Build the semantic-check evaluation report."""
     all_keys = set(labels)
     missing = all_keys - {
         (r.document.document_id, i)
@@ -256,7 +267,16 @@ def report(results: dict, labels: dict, methods: list[str], subset: set | None) 
     return "\n".join(sections)
 
 
+def _semantic_method(value: str) -> str:
+    try:
+        SemanticCheckSettings.from_text(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+    return value
+
+
 def main() -> None:
+    """Parse arguments and print the semantic-check report."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--results", type=Path, required=True, help="accepted parse results JSONL"
@@ -270,8 +290,8 @@ def main() -> None:
     parser.add_argument(
         "--methods",
         nargs="+",
+        type=_semantic_method,
         default=["text", "nli"],
-        choices=["text", "nli"],
     )
     parser.add_argument("--output", type=Path, help="write the report here as Markdown")
     arguments = parser.parse_args()
