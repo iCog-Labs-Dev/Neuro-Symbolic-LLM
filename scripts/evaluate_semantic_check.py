@@ -1,4 +1,4 @@
-"""Measure the semantic checks against hand-labeled parser assertions.
+"""Measure the semantic checks against AI-assisted labels of parser assertions.
 
 Inputs are the accepted parse results (JSONL) and the labels (CSV with one row
 per assertion). Run: python -m scripts.evaluate_semantic_check --help
