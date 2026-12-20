@@ -14,9 +14,12 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
 from parser.semantic.document_metadata import document_metadata, metadata_path
 from parser.semantic.schema import SemanticParseResult, SourceDocument
 from parser.semantic.semantic_parser import (
+    CorrectionState,
     ModelOutputTruncatedError,
     ReferenceSemanticParser,
     SemanticParseError,
@@ -99,11 +102,68 @@ def source_record(
     return identifier, namespace, text, metadata
 
 
+def _read_rejection(
+    raw: str, number: int
+) -> tuple[dict[str, Any], CorrectionState | None]:
+    """Carry other kinds forward and flag corrupt replayable rows without guessing state."""
+    try:
+        row = json.loads(raw)
+        if (
+            not isinstance(row, dict)
+            or not isinstance(row.get("line_number"), int)
+            or isinstance(row["line_number"], bool)
+            or row["line_number"] < 1
+            or not isinstance(row.get("raw_line"), str)
+            or not isinstance(row.get("error"), str)
+        ):
+            raise ValueError(
+                "Expected a rejection with line_number, raw_line and error"
+            )
+    except ValueError as error:
+        return {
+            "line_number": number,
+            "raw_line": raw,
+            "error": str(error),
+            "kind": "invalid_rejection",
+            "replay_reason": "Invalid rejection record",
+        }, None
+
+    kind = row.setdefault("kind", "unknown")
+    if kind not in ("validation", "malformed_correction"):
+        row.setdefault(
+            "replay_reason", f"No replayable candidate for rejection kind {kind!r}"
+        )
+        return row, None
+
+    try:
+        state = CorrectionState.model_validate(
+            {key: row[key] for key in CorrectionState.model_fields if key in row}
+        )
+        if state.annotations.keys() - set(_ANNOTATION_FIELDS):
+            raise ValueError("Unexpected source annotations")
+        if (kind == "validation") != (state.attempts == state.candidate_attempt):
+            raise ValueError("Candidate attempt does not match the rejection kind")
+    except ValueError as error:
+        if isinstance(error, ValidationError):
+            problem = error.errors(include_url=False, include_input=False)[0]
+            field = ".".join(map(str, problem["loc"]))
+            reason = f"{field}: {problem['msg']}" if field else problem["msg"]
+        else:
+            reason = str(error)
+        row.update(
+            kind="invalid_rejection",
+            replay_reason=f"Invalid correction state: {reason}",
+        )
+        return row, None
+    return row, state
+
+
 def _process_record(
     parser: ReferenceSemanticParser,
     raw: str,
     number: int,
     *,
+    replay: bool,
     jsonl: bool,
     corpus_id: str,
     seen: set[tuple[str, str]],
@@ -111,16 +171,23 @@ def _process_record(
 ) -> tuple[SemanticParseResult | None, dict[str, str], dict[str, Any]]:
     """Resolve one input, rebuilding only its identity for completed records."""
     row: dict[str, Any] = {"line_number": number, "raw_line": raw}
-    try:
-        doc_id, corpus, text, annotations = source_record(
-            raw, jsonl=jsonl, corpus_id=corpus_id
-        )
-        document = SourceDocument(
-            document_id=doc_id, corpus_id=corpus, source_text=text
-        )
-    except ValueError as error:
-        row.update(kind="invalid_source", attempts=0, error=str(error))
-        return None, {}, row
+    saved = None
+    if replay:
+        row, saved = _read_rejection(raw, number)
+        if saved is None:
+            return None, {}, row
+        document, annotations = saved.document, saved.annotations
+    else:
+        try:
+            doc_id, corpus, text, annotations = source_record(
+                raw, jsonl=jsonl, corpus_id=corpus_id
+            )
+            document = SourceDocument(
+                document_id=doc_id, corpus_id=corpus, source_text=text
+            )
+        except ValueError as error:
+            row.update(kind="invalid_source", attempts=0, error=str(error))
+            return None, {}, row
 
     key = document.corpus_id, document.document_id
     if key in seen:
@@ -136,8 +203,22 @@ def _process_record(
     if completed:
         return None, annotations, row
 
+    if saved is not None:
+        reason = (
+            "No additional corrections requested"
+            if parser.max_corrections == 0
+            else parser.replay_incompatibility(saved)
+        )
+        if reason:
+            row["replay_reason"] = reason
+            return None, annotations, row
+        row.pop("replay_reason", None)
+
     try:
-        result = parser.parse_document(document, annotations=annotations)
+        if saved is None:
+            result = parser.parse_document(document, annotations=annotations)
+        else:
+            result = parser.retry_rejected(saved)
     except SemanticParseError as error:
         row.update(kind=error.kind, attempts=error.attempts, error=str(error))
         if error.correction is not None:
@@ -161,7 +242,8 @@ def _process_record(
 def export_catalog_documents(
     parser: ReferenceSemanticParser,
     *,
-    input_path: str | Path,
+    input_path: str | Path | None = None,
+    retry_rejected: str | Path | None = None,
     output_path: str | Path,
     rejected_path: str | Path,
     student_pairs_path: str | Path | None = None,
@@ -172,15 +254,19 @@ def export_catalog_documents(
     resume: bool = False,
     progress_every: int = 100,
 ) -> ExportResult:
-    """Stream documents and retain fingerprinted checkpoints on interruption."""
+    """Export one source or replay saved failures, checkpointing both modes."""
     import sys
 
     if not isinstance(parser, ReferenceSemanticParser):
         raise ValueError("Document export requires a teacher parser")
     if progress_every < 1:
         raise ValueError("progress_every must be positive")
+    replay = retry_rejected is not None
+    source_path = retry_rejected if retry_rejected is not None else input_path
+    if source_path is None or (replay and input_path is not None):
+        raise ValueError("Supply exactly one input file or retry_rejected file")
     source, accepted, rejected = (
-        Path(input_path),
+        Path(source_path),
         Path(output_path),
         Path(rejected_path),
     )
@@ -199,17 +285,27 @@ def export_catalog_documents(
     partials = {
         name: path.with_name(path.name + ".partial") for name, path in outputs.items()
     }
-    paths = [
-        source,
-        checkpoint,
-        checkpoint.with_name(checkpoint.name + ".tmp"),
-        *outputs.values(),
-        *partials.values(),
-    ]
-    if len({path.resolve() for path in paths}) != len(paths):
+    temporary = checkpoint.with_name(checkpoint.name + ".tmp")
+    paths = [source, checkpoint, temporary, *outputs.values(), *partials.values()]
+    resolved = {path.resolve() for path in paths}
+    if len(resolved) != len(paths) or any(
+        resolved.intersection(path.parents) for path in resolved
+    ):
         raise ValueError("Input and output paths must all differ")
     if not source.is_file():
         raise FileNotFoundError(f"Source file not found: {source}")
+    for path in paths[1:]:
+        if path.is_symlink():
+            raise ValueError(f"Export artifacts must not use symlinks: {path}")
+        if path.exists():
+            if path.samefile(source) or path.stat().st_nlink > 1:
+                raise ValueError(
+                    "Input and output paths must all differ and avoid hard links"
+                )
+            if not resume or path == temporary:
+                raise FileExistsError(f"Output already exists: {path}")
+            if not path.is_file():
+                raise ValueError(f"Expected a regular export artifact: {path}")
     identity = {
         "source_sha256": _file_digest(source),
         "source_path": str(source.resolve()),
@@ -233,6 +329,15 @@ def export_catalog_documents(
         "include_metta": include_metta,
         "asserted_only": asserted_only,
     }
+    # Omitting one keeps default-budget export checkpoints compatible.
+    if replay or parser.max_corrections != 1:
+        identity["max_corrections"] = parser.max_corrections
+    if replay:
+        identity.update(
+            mode="retry_rejected",
+            ontology_versions=parser.ontology_versions,
+            require_structured_output=parser.require_structured_output,
+        )
     state: dict[str, Any] = {
         "identity": identity,
         "line_number": 0,
@@ -247,7 +352,9 @@ def export_catalog_documents(
             raise ValueError(
                 "Export checkpoint does not match source, outputs, model, or prompt"
             )
-        if set(state.get("files", {})) != set(outputs):
+        if not isinstance(state.get("files"), dict) or set(state["files"]) != set(
+            outputs
+        ):
             raise ValueError("Export checkpoint has an invalid artifact set")
         if any(
             not isinstance(state.get(name), int)
@@ -256,12 +363,10 @@ def export_catalog_documents(
             for name in ("line_number", "accepted", "rejected")
         ) or not isinstance(state.get("complete"), bool):
             raise ValueError("Export checkpoint has invalid counters")
+        if state["accepted"] + state["rejected"] != state["line_number"]:
+            raise ValueError("Export checkpoint has inconsistent counters")
         for name, partial in partials.items():
             path = partial if partial.exists() else outputs[name]
-            if path.is_symlink() or path.samefile(source):
-                raise ValueError(
-                    "Resume artifacts must not alias the source or use symlinks"
-                )
             if not partial.exists() and not state["complete"]:
                 raise ValueError(f"Missing partial export: {partial}")
             record = state["files"][name]
@@ -282,12 +387,6 @@ def export_catalog_documents(
                 raise ValueError(f"Export checkpoint artifact differs: {path}")
             if outputs[name].exists() and partial.exists():
                 raise FileExistsError(f"Output already exists: {outputs[name]}")
-    else:
-        for path in [checkpoint, *outputs.values(), *partials.values()]:
-            if path.exists():
-                raise FileExistsError(
-                    f"Output already exists: {path}; use --resume for an interrupted export"
-                )
     for path in outputs.values():
         path.parent.mkdir(parents=True, exist_ok=True)
     if not state["complete"]:
@@ -337,6 +436,7 @@ def export_catalog_documents(
                             parser,
                             raw,
                             number,
+                            replay=replay,
                             jsonl=source.suffix.lower() == ".jsonl",
                             corpus_id=corpus_id or source.stem,
                             seen=seen,
@@ -401,7 +501,7 @@ def export_catalog_documents(
             raise
     for name, partial in partials.items():
         if partial.exists():
-            if outputs[name].exists():
+            if outputs[name].exists() or outputs[name].is_symlink():
                 raise FileExistsError(f"Output already exists: {outputs[name]}")
             partial.rename(outputs[name])
     checkpoint.unlink()
@@ -430,6 +530,6 @@ def _file_digest(path: Path, limit: int | None = None) -> str:
 
 def _write_checkpoint(path: Path, state: dict[str, Any]) -> None:
     temporary = path.with_name(path.name + ".tmp")
-    with temporary.open("w", encoding="utf-8") as file:
+    with temporary.open("x", encoding="utf-8") as file:
         json.dump(state, file, ensure_ascii=False)
     temporary.replace(path)

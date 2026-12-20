@@ -55,6 +55,7 @@ def run_export(arguments: argparse.Namespace) -> int:
         result = export_catalog_documents(
             parser,
             input_path=arguments.input,
+            retry_rejected=getattr(arguments, "retry_rejected", None),
             output_path=arguments.output,
             rejected_path=arguments.rejected_output
             or arguments.output.with_name(f"{arguments.output.stem}.rejected.jsonl"),

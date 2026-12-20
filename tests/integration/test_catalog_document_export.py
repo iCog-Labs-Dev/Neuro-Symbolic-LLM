@@ -58,11 +58,11 @@ def _answer(*, prompt: str, model: str) -> str:
 
 
 def _parser(generate=_answer, catalog=None, model_name="teacher-model", **config):
+    config.setdefault("enable_routing", False)
     return ReferenceSemanticParser(
         backend=CallableBackend(generate, provider_name="test-provider"),
         config=SemanticParserConfig(
             model_name=model_name,
-            enable_routing=False,
             **config,
         ),
         catalog=catalog,
@@ -714,3 +714,401 @@ def test_rejections_preserve_raw_source_state_and_annotations(tmp_path):
     (accepted,) = _rows(result.output_path)
     assert accepted["document"]["document_id"] == "doc-3"
     assert "attempts" not in accepted
+
+
+def _failed_export(tmp_path, *texts):
+    source = tmp_path / "input.txt"
+    source.write_text("".join(text + "\n" for text in texts), encoding="utf-8")
+    result = export_catalog_documents(
+        _parser(lambda **_: "{}", max_corrections=0),
+        input_path=source,
+        **_outputs(tmp_path, "first"),
+    )
+    return result.rejected_path
+
+
+@pytest.mark.parametrize("command", ["export-documents", "build-dataset", None])
+def test_replay_cli_preserves_source_identity_and_uses_normal_writers(
+    tmp_path,
+    monkeypatch,
+    command,
+):
+    source = tmp_path / "source.jsonl"
+    text = "Mira left."
+    manifest = {"text": text, "source_dataset": "pilot", "source_domain": "news"}
+    source.write_text(
+        json.dumps(manifest) + "\n" + _source_line("d2", "Sol arrived."),
+        encoding="utf-8",
+    )
+    initial = iter(
+        [{"run_discourse": True}, {}, {"run_discourse": False}, target("Sol arrived.")]
+    )
+    parser = _parser(
+        lambda **_: json.dumps(next(initial)), enable_routing=True, max_corrections=0
+    )
+    original = export_catalog_documents(
+        parser, input_path=source, **_outputs(tmp_path, "original")
+    )
+    (saved,) = _rows(original.rejected_path)
+    before = original.rejected_path.read_bytes()
+    calls = []
+
+    def generate(*, prompt, model):
+        calls.append(prompt)
+        return json.dumps(target(text))
+
+    monkeypatch.setattr(
+        model_config, "create_backend", lambda profile: CallableBackend(generate)
+    )
+    args = [command] if command else []
+    args.extend(
+        [
+            "--retry-rejected",
+            str(original.rejected_path),
+            "--output",
+            str(tmp_path / "recovered.jsonl"),
+            "--student-pairs-output",
+            str(tmp_path / "pairs.jsonl"),
+            "--include-metta",
+            "--max-corrections",
+            "1",
+        ]
+    )
+    main = cli.main if command else catalog_document_cli.main
+    assert main(args) == 0
+    (prompt,) = calls
+    assert (
+        "## VALIDATION CORRECTION" in prompt
+        and "Discourse ontology versions:" in prompt
+    )
+    assert json.loads(prompt.split("Previous JSON:\n")[1]) == saved["failed_json"]
+    assert "\n".join(saved["errors"]) in prompt
+    (accepted,) = _rows(tmp_path / "recovered.jsonl")
+    assert accepted["document"] == saved["document"]
+    assert accepted["provenance"]["prompt_version"] == saved["prompt_version"]
+    assert (
+        accepted["document"]["document_id"]
+        != _rows(original.output_path)[0]["document"]["document_id"]
+    )
+    assert _rows(tmp_path / "recovered.rejected.jsonl") == []
+    (metadata,) = _rows(tmp_path / "recovered.metadata.jsonl")
+    (pair,) = _rows(tmp_path / "pairs.jsonl")
+    assert metadata["metta"] == ["(Event e1)"]
+    for row in (metadata, pair):
+        assert row["document_id"] == saved["document"]["document_id"]
+        assert row["source_dataset"] == "pilot" and row["source_domain"] == "news"
+    assert original.rejected_path.read_bytes() == before
+
+
+def test_repeated_replay_continues_from_last_decoded_candidate(tmp_path):
+    source = tmp_path / "input.jsonl"
+    raw = _source_line("doc-one", "Mira left.", "corpus")
+    source.write_text(raw, encoding="utf-8")
+    invalid = target("Mira left.")
+    invalid["assertions"][0]["confidence"] = 7
+    replies = iter(
+        ["{}", "{}", json.dumps(invalid), "{}", "bad", json.dumps(target("Mira left."))]
+    )
+    calls = []
+
+    def generate(*, prompt, model):
+        calls.append(prompt)
+        return next(replies)
+
+    teacher = _parser(generate, max_corrections=2)
+    first = export_catalog_documents(
+        teacher, input_path=source, **_outputs(tmp_path, "first")
+    )
+    second = export_catalog_documents(
+        teacher, retry_rejected=first.rejected_path, **_outputs(tmp_path, "second")
+    )
+    (original,) = _rows(first.rejected_path)
+    (saved,) = _rows(second.rejected_path)
+    assert original["attempts"] == original["candidate_attempt"] == 3
+    assert saved["kind"] == "malformed_correction"
+    assert (saved["attempts"], saved["candidate_attempt"]) == (5, 4)
+    for key in (
+        "line_number",
+        "raw_line",
+        "document",
+        "initial_errors",
+        "original_assertion_count",
+        "original_entity_count",
+    ):
+        assert saved[key] == original[key]
+    assert saved["raw_line"] == raw
+    assert saved["failed_json"] == {} and saved["errors"] == original["initial_errors"]
+    last = export_catalog_documents(
+        teacher, retry_rejected=second.rejected_path, **_outputs(tmp_path, "last")
+    )
+    assert last.accepted == 1 and last.rejected == 0 and len(calls) == 6
+    for prompt, state in [(calls[3], original), (calls[4], saved), (calls[5], saved)]:
+        details = prompt.split("## VALIDATION CORRECTION")[1]
+        errors, previous = details.split("Validation errors:\n")[1].split(
+            "\n\nPrevious JSON:\n"
+        )
+        assert errors == "\n".join(state["errors"])
+        assert json.loads(previous) == state["failed_json"]
+
+
+def test_replay_quarantines_corrupt_state_and_carries_other_kinds(tmp_path):
+    source = _failed_export(tmp_path, "Mira left.")
+    (valid,) = _rows(source)
+    legacy = {"line_number": 11, "raw_line": "raw", "error": "earlier failure"}
+    other = [
+        legacy,
+        *[
+            dict(legacy, kind=kind)
+            for kind in ("routing", "initial_response", "parse_error", "other")
+        ],
+    ]
+    corrupt = [
+        dict(valid, **fields)
+        for fields in [
+            {"attempts": True},
+            {"attempts": 2},
+            {"candidate_attempt": 2},
+            {"kind": "malformed_correction"},
+            {"annotations": {"bad": "value"}},
+            {"errors": []},
+            {"original_entity_count": 9},
+            {"failed_json": []},
+            {"initial_errors": ["stale"]},
+            {"document": {}},
+        ]
+    ]
+    old = valid.copy()
+    del old["initial_errors"]
+    mixed = tmp_path / "mixed.jsonl"
+    mixed.write_text(
+        "bad JSON\n" + "\n".join(map(json.dumps, [*other, *corrupt, old])),
+        encoding="utf-8",
+    )
+    before = mixed.read_bytes()
+
+    def unexpected(**kw):
+        pytest.fail("unexpected correction")
+
+    zero = export_catalog_documents(
+        _parser(unexpected, max_corrections=0),
+        retry_rejected=mixed,
+        **_outputs(tmp_path, "zero"),
+    )
+    rows = _rows(zero.rejected_path)
+    assert [row["kind"] for row in rows] == [
+        "invalid_rejection",
+        "unknown",
+        "routing",
+        "initial_response",
+        "parse_error",
+        "other",
+        *(["invalid_rejection"] * len(corrupt)),
+        "validation",
+    ]
+    assert all(row["replay_reason"] for row in rows)
+    assert rows[0]["raw_line"] == "bad JSON"
+    assert all(rows[-1][key] == value for key, value in old.items())
+    assert mixed.read_bytes() == before
+    calls = []
+
+    def generate(**kw):
+        calls.append(kw["prompt"])
+        return json.dumps(target("Mira left."))
+
+    result = export_catalog_documents(
+        _parser(generate),
+        retry_rejected=zero.rejected_path,
+        **_outputs(tmp_path, "next"),
+    )
+    assert result.accepted == len(calls) == 1 and result.rejected == len(rows) - 1
+    assert "## VALIDATION CORRECTION" in calls[0]
+
+
+@pytest.mark.parametrize("command", ["export-documents", "build-dataset", None])
+def test_replay_requires_exactly_one_input(command, capsys):
+    main = cli.main if command else catalog_document_cli.main
+    args = [command] if command else []
+    with pytest.raises(SystemExit) as help_exit:
+        main([*args, "--help"])
+    assert help_exit.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "without repeating routing or extraction" in help_text
+    assert "interrupted export or replay" in help_text
+    for inputs in ([], ["--input", "input.txt", "--retry-rejected", "errors.jsonl"]):
+        with pytest.raises(SystemExit) as error:
+            main([*args, *inputs, "--output", "out.jsonl"])
+        assert error.value.code == 2
+        assert "--retry-rejected" in capsys.readouterr().err
+
+
+def test_replay_incompatible_catalog_or_route_is_preserved(tmp_path):
+    source = _failed_export(tmp_path, "One.", "Two.", "Three.")
+    rows = _rows(source)
+    rows[0]["ontology_versions"] = ["other"]
+    rows[1]["prompt_version"] = "unrecognized"
+    rows[2]["run_discourse"] = True
+    source.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    result = export_catalog_documents(
+        _parser(lambda **_: pytest.fail("unexpected call")),
+        retry_rejected=source,
+        **_outputs(tmp_path, "next"),
+    )
+    carried = _rows(result.rejected_path)
+    assert "ontology" in carried[0].pop("replay_reason")
+    for row in carried[1:]:
+        assert "prompt" in row.pop("replay_reason")
+    assert carried == rows
+
+
+@pytest.mark.parametrize(
+    "collision",
+    [
+        "same",
+        "relative",
+        "checkpoint",
+        "temporary",
+        "partial",
+        "existing",
+        "symlink",
+        "hardlink",
+        "dangling",
+        "existing-temp",
+        "existing-checkpoint",
+    ],
+)
+def test_replay_protects_inputs_and_artifacts(tmp_path, monkeypatch, collision):
+    monkeypatch.chdir(tmp_path)
+    source = Path("input.jsonl")
+    source.write_bytes(b"input")
+    output = Path("out.jsonl")
+    rejected = Path("errors.jsonl")
+    checkpoint = Path("out.jsonl.checkpoint.json")
+    temporary = Path("out.jsonl.checkpoint.json.tmp")
+    if collision == "same":
+        rejected = output
+    elif collision == "relative":
+        rejected = source.absolute()
+    elif collision == "checkpoint":
+        rejected = checkpoint
+    elif collision == "temporary":
+        rejected = temporary
+    elif collision == "partial":
+        rejected = Path("out.jsonl.partial")
+    elif collision == "existing":
+        output.write_bytes(b"keep")
+    elif collision == "symlink":
+        rejected.symlink_to(source)
+    elif collision == "hardlink":
+        output.hardlink_to(source)
+    elif collision == "dangling":
+        temporary.symlink_to("missing")
+    elif collision == "existing-temp":
+        temporary.write_bytes(b"keep")
+    else:
+        checkpoint.write_bytes(b"keep")
+
+    def snapshot():
+        return {
+            p: p.readlink() if p.is_symlink() else p.read_bytes()
+            for p in tmp_path.iterdir()
+        }
+
+    before = snapshot()
+    with pytest.raises((FileExistsError, ValueError)):
+        export_catalog_documents(
+            _parser(), retry_rejected=source, output_path=output, rejected_path=rejected
+        )
+    assert snapshot() == before
+
+
+def test_interrupted_replay_requires_same_input_and_settings(tmp_path):
+    source = _failed_export(tmp_path, "One.", "Two.")
+    original = source.read_bytes()
+    options = _outputs(tmp_path, "next")
+    calls = []
+
+    def generate(*, prompt, model):
+        calls.append(prompt)
+        if len(calls) == 2:
+            raise ConnectionError("offline")
+        return json.dumps(target("One." if len(calls) == 1 else "Two."))
+
+    parser = _parser(generate, max_corrections=2)
+    with pytest.raises(ModelGenerationError, match="ConnectionError"):
+        export_catalog_documents(parser, retry_rejected=source, **options)
+    checkpoint = tmp_path / "next.jsonl.checkpoint.json"
+    snapshot = checkpoint.read_bytes()
+    state = json.loads(snapshot)
+    assert state["line_number"] == state["accepted"] == 1
+    assert state["identity"]["max_corrections"] == 2
+    partial = tmp_path / "next.jsonl.partial"
+    with partial.open("ab") as handle:
+        handle.write(b"incomplete")
+    prefix = partial.read_bytes()
+    for settings in (
+        {"max_corrections": 1},
+        {"model_name": "other", "max_corrections": 2},
+    ):
+        with pytest.raises(ValueError, match="checkpoint"):
+            export_catalog_documents(
+                _parser(generate, **settings),
+                retry_rejected=source,
+                resume=True,
+                **options,
+            )
+    with pytest.raises(ValueError, match="checkpoint"):
+        export_catalog_documents(parser, input_path=source, resume=True, **options)
+    source.write_bytes(original + b"\n")
+    with pytest.raises(ValueError, match="checkpoint"):
+        export_catalog_documents(parser, retry_rejected=source, resume=True, **options)
+    source.write_bytes(original)
+
+    alias = tmp_path / "unrelated"
+    alias.hardlink_to(partial)
+    with pytest.raises(ValueError, match="hard link"):
+        export_catalog_documents(parser, retry_rejected=source, resume=True, **options)
+    assert alias.read_bytes() == prefix
+    alias.unlink()
+    temp = tmp_path / "next.jsonl.checkpoint.json.tmp"
+    temp.symlink_to(source)
+    with pytest.raises(ValueError):
+        export_catalog_documents(parser, retry_rejected=source, resume=True, **options)
+    temp.unlink()
+    assert checkpoint.read_bytes() == snapshot and partial.read_bytes() == prefix
+    assert len(calls) == 2
+    result = export_catalog_documents(
+        parser, retry_rejected=source, resume=True, **options
+    )
+    assert result.accepted == 2 and result.rejected == 0
+    assert [row["document"]["source_text"] for row in _rows(result.output_path)] == [
+        "One.",
+        "Two.",
+    ]
+    assert len(_rows(result.metadata_path)) == 2
+    assert len(calls) == 3 and calls[2] == calls[1]
+    assert all("## VALIDATION CORRECTION" in prompt for prompt in calls)
+    assert source.read_bytes() == original and not checkpoint.exists()
+
+
+def test_default_export_checkpoint_retains_legacy_budget(tmp_path):
+    source = tmp_path / "input.txt"
+    source.write_text("One.", encoding="utf-8")
+    options = _outputs(tmp_path, "old")
+
+    def offline(**kwargs):
+        raise ConnectionError
+
+    with pytest.raises(ModelGenerationError):
+        export_catalog_documents(_parser(offline), input_path=source, **options)
+    state = json.loads((tmp_path / "old.jsonl.checkpoint.json").read_bytes())
+    assert (
+        "max_corrections" not in state["identity"] and "mode" not in state["identity"]
+    )
+    with pytest.raises(ValueError, match="checkpoint"):
+        export_catalog_documents(
+            _parser(max_corrections=0), input_path=source, resume=True, **options
+        )
+    result = export_catalog_documents(
+        _parser(), input_path=source, resume=True, **options
+    )
+    assert result.accepted == 1

@@ -1187,6 +1187,22 @@ class ReferenceSemanticParser(_BaseSemanticParser):
         )
         return self.retry_rejected(state, aliases=aliases)
 
+    def replay_incompatibility(self, state: CorrectionState) -> str | None:
+        """Explain why the saved route cannot be used with this parser."""
+        if state.ontology_versions != self.ontology_versions:
+            return "Candidate requires ontology versions " + ", ".join(
+                state.ontology_versions
+            )
+        version = build_routed_extraction_prompt(
+            "prompt identity", catalog=self._catalog, run_discourse=state.run_discourse
+        ).version
+        if not state.run_discourse and state.prompt_version == version:
+            return None
+        routed = build_router_prompt("prompt identity").version + "|" + version
+        if state.prompt_version != routed:
+            return "Saved prompt version does not match the current extraction route"
+        return None
+
     def retry_rejected(
         self, state: CorrectionState, *, aliases: Mapping[str, str] | None = None
     ) -> SemanticParseResult:

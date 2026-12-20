@@ -59,11 +59,21 @@ def _add_correction_argument(arguments: argparse.ArgumentParser) -> None:
 
 def add_document_export_arguments(arguments: argparse.ArgumentParser) -> None:
     """Register source, output, and operational export options."""
-    arguments.add_argument(
+    source = arguments.add_mutually_exclusive_group(required=True)
+    source.add_argument(
         "--input",
-        required=True,
         type=Path,
         help="UTF-8 text with one sentence per line, or a JSONL source/pilot manifest",
+    )
+    source.add_argument(
+        "--retry-rejected",
+        type=Path,
+        metavar="JSONL",
+        help=(
+            "correct validation and malformed_correction rows from saved JSON and errors "
+            "without repeating routing or extraction. Other rows are copied. "
+            "Use new output paths for a fresh replay."
+        ),
     )
     arguments.add_argument(
         "--output", required=True, type=Path, help="accepted parse-result JSONL"
@@ -94,7 +104,9 @@ def add_document_export_arguments(arguments: argparse.ArgumentParser) -> None:
         help="render asserted-only MeTTa in the sidecar; parse results remain complete",
     )
     arguments.add_argument(
-        "--resume", action="store_true", help="resume a matching interrupted export"
+        "--resume",
+        action="store_true",
+        help="continue an interrupted export or replay with the same input, settings and outputs",
     )
     arguments.add_argument(
         "--progress-every",
