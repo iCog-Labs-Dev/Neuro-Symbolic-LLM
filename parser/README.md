@@ -65,6 +65,8 @@ flowchart LR
     validate --> accepted[("Accepted")]
     validate -. invalid .-> correction["Correct once<br/>(teacher only)"]
     correction -. "still invalid" .-> rejected[("Rejected")]
+    accepted --> semantic["Semantic check<br/>off by default"]
+    semantic --> export["Export metadata"]
     accepted --> metta["MeTTa view"]
     accepted --> pairs[("Student pairs")]
     accepted --> miner[("hybrid-miner")]
@@ -112,6 +114,44 @@ repair is recorded in `provenance.repairs`, so its rate can be measured.
 | `unresolved_pronoun` | Recorded a pronoun the model left unresolved |
 | `rule_duplicate` | Removed a standalone copy of a rule part |
 | `quote_case` | Restored the source spelling of a quote that differed only by letter case |
+
+### Semantic check
+
+Validation checks structure and catalog, not meaning. The optional semantic
+check compares accepted assertions with their evidence quotes.
+
+```text
+Evidence:  "The Supplier shall deliver the Goods."
+Assertion: deliver(supplier, goods), modality none
+Finding:   assertions[0] (modality): The evidence expresses obligation but modality is none.
+```
+
+| Method | What it finds | Extra |
+| --- | --- | --- |
+| `off` | Nothing; export metadata is unchanged | none |
+| `text` | Negation vs polarity; obligation/permission vs modality | none |
+| `nli` | Assertions contradicted by the evidence | `semantic-check` |
+| `text+nli` | Text findings plus evidence contradictions | `semantic-check` |
+
+The text check does not check entity types, predicate, argument roles,
+factuality, rules, discourse relations, or missing assertions.
+
+The first use of `nli` downloads the model. The `semantic-check` extra installs
+sentence-transformers and torch: `pip install -e ".[semantic-check]"`.
+
+```python
+from parser.semantic.semantic_check import SemanticChecker, SemanticCheckSettings
+
+settings = SemanticCheckSettings.from_text("text")
+checker = SemanticChecker(settings)
+checker.ensure_available()
+findings = checker.check(result)
+```
+
+The CLI flag is `--semantic-check off|text|nli|text+nli`, default `off`;
+findings go to export metadata as `semantic_findings`.
+
+For measurements run `python -m scripts.evaluate_semantic_check --help`.
 
 ### MeTTa view
 
@@ -211,37 +251,6 @@ python -m symbolic_pipeline --input data/results.jsonl --output data/documents.j
 ```
 
 Every command has `--help` for its options.
-
-## Semantic check
-
-The parser validates format only. An optional check compares each accepted
-assertion with its own evidence quote and writes the findings to the metadata
-sidecar (`<output-stem>.metadata.jsonl`, key `semantic_findings`).
-
-```bash
-python -m parser.semantic export-documents --input data/source.jsonl --output data/results.jsonl --semantic-check text
-```
-
-| Method | What it checks | Extra needed |
-| --- | --- | --- |
-| `off` (default) | Nothing; the export is unchanged | none |
-| `text` | Negation vs polarity, shall/must vs modality, permitted/allowed/may vs modality | none |
-| `nli` | Assertions the evidence contradicts (nli-deberta-v3-xsmall) | `semantic-check` |
-
-`nli` needs `pip install -e ".[semantic-check]"`. Each finding
-has `assertion_index`, `category`, `message` and `score`. In Python:
-`check_meaning(result, "text")` from `parser.semantic.semantic_check`.
-
-To measure the methods on labeled assertions (precision, recall and time per
-method, per finding category and per label code):
-
-```bash
-python -m scripts.evaluate_semantic_check --results results.jsonl \
-    --annotations annotations.csv --methods text nli --output report.md
-```
-
-Add `--hand-checked subset.csv` (columns `document_id`, `assertion_id`) to
-repeat the numbers on the hand-checked labels only.
 
 ## Testing
 

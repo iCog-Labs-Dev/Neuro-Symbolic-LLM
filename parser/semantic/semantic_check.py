@@ -1,4 +1,8 @@
-"""Semantic checks for accepted parser outputs."""
+"""Check accepted assertions against evidence.
+
+This does not check entity types, predicate, argument roles, factuality,
+rules, discourse relations, or missing assertions.
+"""
 
 from __future__ import annotations
 
