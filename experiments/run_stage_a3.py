@@ -33,7 +33,7 @@ from stages.results import (  # noqa: E402
     default_run_name,
     run_metadata,
 )
-from stages.stage_A.a3 import A3HybridConfig, A3Model  # noqa: E402
+from stages.stage_A.a3.local_pc import LocalConfig, LocalPCModel  # noqa: E402
 from stages.stage_base import (  # noqa: E402
     RunConfig,
     apply_run_overrides,
@@ -128,7 +128,7 @@ def apply_overrides(
 
     cfg = apply_run_overrides(cfg, args)
 
-    objective: A3HybridConfig = cfg.objective
+    objective: LocalConfig = cfg.objective
 
     if args.eta_z is not None:
         objective = replace(
@@ -155,7 +155,7 @@ def apply_overrides(
 
 def evaluate_deployment(
     substrate: FrozenSubstrate,
-    model: A3Model,
+    model: LocalPCModel,
     params,
     eval_batches,
     *,
@@ -218,26 +218,11 @@ def evaluate_deployment(
 # ---------------------------------------------------------------------
 
 
-def make_a3_gradient_fn(model: A3Model):
+def make_a3_gradient_fn(model: LocalPCModel):
     """Adapt A3's custom PC gradients to the shared training interface."""
 
     def a3_gradient_fn(params, batch, key):
-        grads, aux = model.train_grads(
-            params,
-            batch,
-            key,
-        )
-
-        metrics = {
-            "total": aux["energy_after_exact"],
-            "task": aux["task"],
-            "pc_energy": aux["spring"],
-        }
-
-        if "kl" in aux:
-            metrics["kl"] = aux["kl"]
-
-        return grads, metrics
+        return model.train_grads(params, batch, key)
 
     return a3_gradient_fn
 
@@ -259,15 +244,19 @@ def run_one(
     start_time: float,
 ) -> int:
     train_cfg = cfg.training
-    objective: A3HybridConfig = cfg.objective
+    objective: LocalConfig = cfg.objective
 
     # -------------------------------------------------------------
     # Build A3 model
     # -------------------------------------------------------------
 
-    model = A3Model(
+    # The terminal block has no successor observation.
+    layers = tuple(i for i in adapter.layers if i + 1 < substrate.architecture.num_layers)
+    if not layers:
+        raise ValueError('A3 needs a source layer with a successor block')
+    model = LocalPCModel(
         substrate,
-        layers=adapter.layers,
+        layers=layers,
         rank=cfg.adapter.rank,
         seq_len=train_cfg.seq_len,
         scale=adapter.scale,
@@ -338,12 +327,15 @@ def run_one(
                 "model": train_cfg.model,
                 "num_layers": substrate.architecture.num_layers,
                 "hidden_size": substrate.architecture.hidden_size,
-                "adapted_layers": list(adapter.layers),
+                "adapted_layers": list(layers),
                 "trainable_params": n_trainable,
                 "frozen_params": n_frozen,
                 "infer_steps": objective.infer_steps,
                 "eta_z": objective.eta_z,
                 "lambda_kl": objective.lambda_kl,
+                "anchor_weight": objective.anchor_weight,
+                "step_weight": objective.step_weight,
+                "nudge_weight": objective.nudge_weight,
                 "epochs": {domain.name: domain.epochs for domain in domains},
                 "jit": train_cfg.jit,
                 "runtime_data": runtime_data.metadata,
@@ -403,7 +395,7 @@ def run_one(
             global_step=summary["steps"],
             stage="A3",
             model=train_cfg.model,
-            adapted_layers=list(adapter.layers),
+            adapted_layers=list(layers),
             rank=cfg.adapter.rank,
             scale=adapter.scale,
             infer_steps=objective.infer_steps,
@@ -478,7 +470,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     cfg = apply_overrides(
         load_configs(
             args.config,
-            A3HybridConfig,
+            LocalConfig,
             objective_section="a3_hybrid",
         ),
         args,
