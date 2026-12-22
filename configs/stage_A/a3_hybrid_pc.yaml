@@ -17,8 +17,8 @@ a3_hybrid:
   eta_z: 0.001
   sigma2: 1.0
   lambda_kl: 0.01
-  anchor_weight: 0.0
-  step_weight: 0.0
-  nudge_weight: 0.0
+  anchor_weight: 1.0
+  step_weight: 1.0
+  nudge_weight: 1.0
   predictor_init_std: 0.01
   projection_init_std: 0.1
