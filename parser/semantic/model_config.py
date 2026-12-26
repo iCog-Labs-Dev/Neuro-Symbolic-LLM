@@ -34,6 +34,7 @@ from parser.semantic.backends import (
     OpenAICompatibleBackend,
     TransformersBackend,
 )
+from parser.semantic.semantic_check import SemanticCheckSettings
 from parser.semantic.semantic_parser import (
     DistilledSemanticParser,
     ReferenceSemanticParser,
@@ -51,6 +52,7 @@ class ModelProfile:
     provider: str
     model: str
     settings: dict[str, Any]
+    semantic_check: str = "off"
 
 
 # ── Configuration loading ────────────────────────────────────────────────────
@@ -108,6 +110,18 @@ def load_model_profile(
     if not isinstance(model, str) or not model.strip():
         raise ValueError(f"Profile {selected_name!r} must define a model")
 
+    semantic_check = raw_profile.get("semantic_check", "off")
+    if not isinstance(semantic_check, str):
+        raise ValueError(
+            f"Profile {selected_name!r} setting 'semantic_check' must be a string"
+        )
+    try:
+        SemanticCheckSettings.from_text(semantic_check)
+    except ValueError as error:
+        raise ValueError(
+            f"Profile {selected_name!r} setting 'semantic_check' is invalid: {error}"
+        ) from error
+
     return ModelProfile(
         name=selected_name,
         provider=provider.strip(),
@@ -115,8 +129,9 @@ def load_model_profile(
         settings={
             key: value
             for key, value in raw_profile.items()
-            if key not in {"provider", "model", "model_env"}
+            if key not in {"provider", "model", "model_env", "semantic_check"}
         },
+        semantic_check=semantic_check.strip(),
     )
 
 

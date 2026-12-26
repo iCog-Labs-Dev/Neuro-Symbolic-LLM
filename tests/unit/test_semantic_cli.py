@@ -93,6 +93,72 @@ def test_document_commands_delegate_with_current_target(tmp_path, monkeypatch, c
     assert captured[0].output == output
 
 
+@pytest.mark.parametrize(
+    ("flag", "expected"),
+    [
+        ([], "text+nli"),
+        (["--semantic-check", "text"], "text"),
+    ],
+)
+def test_document_export_uses_profile_semantic_check_and_flag_override(
+    monkeypatch, tmp_path, flag, expected
+):
+    from types import SimpleNamespace
+
+    from parser.semantic import catalog_document_cli
+
+    profile = model_config.ModelProfile(
+        name="test",
+        provider="ollama",
+        model="m",
+        settings={},
+        semantic_check="text+nli",
+    )
+    captured = {}
+    monkeypatch.setattr(
+        catalog_document_cli,
+        "load_model_profile",
+        lambda *_, **__: profile,
+    )
+    monkeypatch.setattr(
+        catalog_document_cli,
+        "load_manifest_catalog",
+        lambda *_, **__: (object(), None),
+    )
+    monkeypatch.setattr(
+        catalog_document_cli,
+        "build_reference_semantic_parser",
+        lambda *_, **__: object(),
+    )
+    monkeypatch.setattr(
+        catalog_document_cli,
+        "export_catalog_documents",
+        lambda *_, **kwargs: captured.update(kwargs)
+        or SimpleNamespace(
+            accepted=0,
+            rejected=0,
+            output_path=tmp_path / "results.jsonl",
+            rejected_path=tmp_path / "rejected.jsonl",
+            metadata_path=tmp_path / "metadata.jsonl",
+            student_pairs_path=None,
+            semantic_findings=0,
+        ),
+    )
+    arguments = cli.build_argument_parser().parse_args(
+        [
+            "export-documents",
+            "--input",
+            str(tmp_path / "source.txt"),
+            "--output",
+            str(tmp_path / "results.jsonl"),
+            *flag,
+        ]
+    )
+
+    assert catalog_document_cli.run_export(arguments) == 0
+    assert captured["semantic_check"] == expected
+
+
 def test_convert_to_pairs_uses_current_parse_result_jsonl(tmp_path, backend):
     source = tmp_path / "results.jsonl"
     output = tmp_path / "pairs.jsonl"

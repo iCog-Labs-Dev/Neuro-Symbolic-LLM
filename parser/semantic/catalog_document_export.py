@@ -35,6 +35,7 @@ class ExportResult:
     rejected_path: Path
     student_pairs_path: Path | None = None
     metadata_path: Path | None = None
+    semantic_findings: int = 0
 
 
 def _source_fields(raw_line: str) -> tuple[str, str, str]:
@@ -108,6 +109,7 @@ def export_catalog_documents(
     metadata_output: str | Path | None = None,
     include_metta: bool = False,
     asserted_only: bool = False,
+    semantic_check: str = "off",
     resume: bool = False,
     progress_every: int = 100,
 ) -> ExportResult:
@@ -116,6 +118,12 @@ def export_catalog_documents(
 
     if progress_every < 1:
         raise ValueError("progress_every must be positive")
+    from parser.semantic.semantic_check import SemanticChecker, SemanticCheckSettings
+
+    settings = SemanticCheckSettings.from_text(semantic_check)
+    checker = SemanticChecker(settings)
+    if settings.methods:
+        checker.ensure_available()
     source, accepted, rejected = (
         Path(input_path),
         Path(output_path),
@@ -170,6 +178,10 @@ def export_catalog_documents(
         "include_metta": include_metta,
         "asserted_only": asserted_only,
     }
+    if settings.methods:
+        identity["semantic_check"] = "+".join(settings.methods)
+        if "nli" in settings.methods:
+            identity["nli_model"] = settings.nli_model
     state: dict[str, Any] = {
         "identity": identity,
         "line_number": 0,
@@ -329,6 +341,12 @@ def export_catalog_documents(
                                     metadata["metta_asserted_only"] = asserted_only
                                 except ValueError as error:
                                     metadata["rendering_error"] = str(error)
+                            if settings.methods:
+                                from dataclasses import asdict
+
+                                metadata["semantic_findings"] = [
+                                    asdict(finding) for finding in checker.check(result)
+                                ]
                             payloads = {
                                 "documents": result.model_dump_json(),
                                 "metadata": json.dumps(metadata, ensure_ascii=False),
@@ -365,6 +383,12 @@ def export_catalog_documents(
                 raise FileExistsError(f"Output already exists: {outputs[name]}")
             partial.rename(outputs[name])
     checkpoint.unlink()
+    semantic_findings = 0
+    with outputs["metadata"].open("r", encoding="utf-8") as metadata_file:
+        for line in metadata_file:
+            metadata = json.loads(line)
+            if metadata.get("semantic_findings"):
+                semantic_findings += 1
     return ExportResult(
         state["accepted"],
         state["rejected"],
@@ -372,6 +396,7 @@ def export_catalog_documents(
         rejected,
         outputs.get("pairs"),
         outputs["metadata"],
+        semantic_findings,
     )
 
 

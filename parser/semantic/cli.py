@@ -25,6 +25,16 @@ from parser.semantic.semantic_parser import (
 )
 
 
+def _semantic_check_type(value: str) -> str:
+    from parser.semantic.semantic_check import SemanticCheckSettings
+
+    try:
+        SemanticCheckSettings.from_text(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+    return value
+
+
 def add_catalog_arguments(arguments: argparse.ArgumentParser) -> None:
     ontology = arguments.add_mutually_exclusive_group()
     ontology.add_argument(
@@ -76,6 +86,14 @@ def add_document_export_arguments(arguments: argparse.ArgumentParser) -> None:
         "--asserted-only",
         action="store_true",
         help="render asserted-only MeTTa in the sidecar; parse results remain complete",
+    )
+    arguments.add_argument(
+        "--semantic-check",
+        type=_semantic_check_type,
+        default=None,
+        help="off, text, nli, or a combination such as text+nli; check "
+        "accepted assertions and write findings to the metadata sidecar "
+        "(default: model profile or off)",
     )
     arguments.add_argument(
         "--resume", action="store_true", help="resume a matching interrupted export"

@@ -541,3 +541,138 @@ def test_exported_results_convert_to_valid_miner_documents(tmp_path: Path) -> No
     assert [document.document_id for document in documents] == ["doc-1", "doc-2"]
     assert documents[0].assertions[0].predicate == "Event"
     assert documents[0].parser.ontology_versions == catalog.versions
+
+
+def test_semantic_check_writes_findings_only_when_enabled(tmp_path: Path) -> None:
+    input_path = tmp_path / "source.jsonl"
+    input_path.write_text(_source_line("doc-1", "Mira left.") + "\n", encoding="utf-8")
+    catalog = load_ontology_catalog(modules=("upper",))
+    metadata = {}
+    for mode in ("off", "text"):
+        export_catalog_documents(
+            _parser(catalog=catalog),
+            input_path=input_path,
+            output_path=tmp_path / f"{mode}.jsonl",
+            rejected_path=tmp_path / f"{mode}-rejected.jsonl",
+            semantic_check=mode,
+        )
+        lines = (tmp_path / f"{mode}.metadata.jsonl").read_text(encoding="utf-8")
+        metadata[mode] = json.loads(lines.splitlines()[0])
+    assert "semantic_findings" not in metadata["off"]
+    assert isinstance(metadata["text"]["semantic_findings"], list)
+
+
+def test_unknown_semantic_check_is_rejected(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="Unknown semantic check"):
+        export_catalog_documents(
+            _parser(),
+            input_path=tmp_path / "source.jsonl",
+            output_path=tmp_path / "out.jsonl",
+            rejected_path=tmp_path / "rejected.jsonl",
+            semantic_check="bogus",
+        )
+
+
+def test_missing_nli_package_fails_before_export_files(tmp_path: Path, monkeypatch):
+    input_path = tmp_path / "source.jsonl"
+    input_path.write_text(_source_line("doc-1", "Mira left.") + "\n", encoding="utf-8")
+    monkeypatch.setattr("importlib.util.find_spec", lambda name: None)
+    output_path = tmp_path / "out.jsonl"
+    rejected_path = tmp_path / "rejected.jsonl"
+    metadata_path = tmp_path / "metadata.jsonl"
+    with pytest.raises(ValueError, match="pip install"):
+        export_catalog_documents(
+            _parser(),
+            input_path=input_path,
+            output_path=output_path,
+            rejected_path=rejected_path,
+            metadata_output=metadata_path,
+            semantic_check="nli",
+        )
+    assert not output_path.exists()
+    assert not rejected_path.exists()
+    assert not metadata_path.exists()
+    assert not output_path.with_name(output_path.name + ".checkpoint.json").exists()
+
+
+def test_cli_accepts_combined_semantic_check_and_refuses_typo() -> None:
+    parser = cli.build_argument_parser()
+    arguments = parser.parse_args(
+        [
+            "export-documents",
+            "--input",
+            "source.jsonl",
+            "--output",
+            "output.jsonl",
+            "--semantic-check",
+            "text+nli",
+        ]
+    )
+    assert arguments.semantic_check == "text+nli"
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            [
+                "export-documents",
+                "--input",
+                "source.jsonl",
+                "--output",
+                "output.jsonl",
+                "--semantic-check",
+                "txt",
+            ]
+        )
+
+
+def test_export_result_counts_documents_with_findings(tmp_path: Path) -> None:
+    input_path = tmp_path / "source.jsonl"
+    source_text = "Mira did not leave."
+    input_path.write_text(_source_line("doc-1", source_text) + "\n", encoding="utf-8")
+    payload = target(source_text)
+    payload["assertions"][0]["polarity"] = "positive"
+
+    def generate(**kwargs):
+        return json.dumps(payload)
+
+    result = export_catalog_documents(
+        _parser(generate),
+        input_path=input_path,
+        output_path=tmp_path / "out.jsonl",
+        rejected_path=tmp_path / "rejected.jsonl",
+        semantic_check="text",
+    )
+    metadata = json.loads((tmp_path / "out.metadata.jsonl").read_text(encoding="utf-8"))
+    assert metadata["semantic_findings"][0] == {
+        "assertion_index": 0,
+        "category": "polarity",
+        "message": "The evidence contains a negation but polarity is positive.",
+        "score": None,
+    }
+    assert result.semantic_findings == 1
+
+
+def test_resume_rejects_a_different_semantic_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    input_path = tmp_path / "source.jsonl"
+    input_path.write_text(_source_line("doc-1", "Mira left.") + "\n", encoding="utf-8")
+    options = {
+        "input_path": input_path,
+        "output_path": tmp_path / "out.jsonl",
+        "rejected_path": tmp_path / "rejected.jsonl",
+    }
+
+    def generate(**kwargs):
+        raise ConnectionError("offline")
+
+    parser = _parser(generate, model_name="resume-review")
+    with pytest.raises(ModelGenerationError):
+        export_catalog_documents(parser, **options, semantic_check="text")
+    monkeypatch.setattr("importlib.util.find_spec", lambda name: object())
+    for semantic_check in ("off", "nli"):
+        with pytest.raises(ValueError, match="checkpoint"):
+            export_catalog_documents(
+                parser,
+                **options,
+                semantic_check=semantic_check,
+                resume=True,
+            )
