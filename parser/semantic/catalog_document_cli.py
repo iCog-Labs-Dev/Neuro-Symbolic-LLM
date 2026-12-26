@@ -13,6 +13,7 @@ from parser.semantic.cli import add_document_export_arguments
 from parser.semantic.model_config import build_reference_semantic_parser
 from parser.semantic.semantic_parser import (
     ModelGenerationError,
+    SemanticCheckerError,
 )
 
 
@@ -47,6 +48,7 @@ def run_export(arguments: argparse.Namespace) -> int:
         parser = build_reference_semantic_parser(
             arguments.config,
             profile_name=arguments.profile,
+            max_corrections=arguments.max_corrections,
             catalog=catalog,
             model_revision=arguments.model_revision,
             require_structured_output=arguments.require_structured_output,
@@ -54,6 +56,7 @@ def run_export(arguments: argparse.Namespace) -> int:
         result = export_catalog_documents(
             parser,
             input_path=arguments.input,
+            retry_rejected=getattr(arguments, "retry_rejected", None),
             output_path=arguments.output,
             rejected_path=arguments.rejected_output
             or arguments.output.with_name(f"{arguments.output.stem}.rejected.jsonl"),
@@ -65,11 +68,17 @@ def run_export(arguments: argparse.Namespace) -> int:
             resume=getattr(arguments, "resume", False),
             progress_every=getattr(arguments, "progress_every", 100),
         )
-    except (ModelGenerationError, OSError, ValueError) as error:
+    except (ModelGenerationError, SemanticCheckerError, OSError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
     print(f"Accepted: {result.accepted} -> {result.output_path}")
     print(f"Rejected: {result.rejected} -> {result.rejected_path}")
+    rescued = (
+        result.rescued
+        if result.rescued is not None
+        else "unavailable (historical checkpoint)"
+    )
+    print(f"Rescued by correction: {rescued}")
     if result.student_pairs_path is not None:
         print(f"Student pairs: {result.accepted} -> {result.student_pairs_path}")
     print(f"Source metadata: {result.metadata_path}")

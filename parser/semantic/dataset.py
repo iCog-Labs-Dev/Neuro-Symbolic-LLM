@@ -85,6 +85,8 @@ class SemanticDatasetBuilder:
         asserted_only: bool = False,
     ) -> None:
         """Store the parser and dataset-generation policy."""
+        if not isinstance(parser, ReferenceSemanticParser):
+            raise ValueError("Dataset generation requires a teacher parser")
         self._parser = parser
         self._include_metta = include_metta or asserted_only
         self._asserted_only = asserted_only

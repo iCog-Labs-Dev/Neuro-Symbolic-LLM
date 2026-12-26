@@ -484,8 +484,9 @@ def test_rejects_duplicate_entities_and_unresolved_arguments():
         deepcopy(duplicate["extraction"]["entities"][0])
     )
 
-    with pytest.raises(ValidationError, match="Entity IDs must be unique"):
+    with pytest.raises(ValidationError, match="Entity IDs must be unique") as caught:
         SemanticParseResult.model_validate(duplicate)
+    assert caught.value.errors()[0]["loc"] == ("extraction", "entities", 1, "id")
 
     unresolved = valid_result_data()
     unresolved["extraction"]["assertions"][0]["arguments"][0]["entity_id"] = "missing"
@@ -506,10 +507,11 @@ def test_locates_repeated_source_quotes_by_occurrence():
 
     result = SemanticParseResult.model_validate(data)
 
-    assert result.locate(result.extraction.assertions[0].evidence[0]) == (
-        9,
-        13,
-    )
+    quote = result.extraction.assertions[0].evidence[0]
+    assert result.locate(quote) == (9, 13)
+    assert quote.locate(result.document.source_text) == (9, 13)
+    with pytest.raises(ValueError, match="occurrence 1 is not in the source text"):
+        quote.locate("Mira")
 
 
 def test_rejects_source_quotes_that_do_not_resolve():
@@ -521,8 +523,15 @@ def test_rejects_source_quotes_that_do_not_resolve():
     with pytest.raises(
         ValidationError,
         match="occurrence 1 is not in the source text",
-    ):
+    ) as caught:
         SemanticParseResult.model_validate(data)
+    assert caught.value.errors()[0]["loc"] == (
+        "extraction",
+        "assertions",
+        0,
+        "evidence",
+        0,
+    )
 
 
 def test_accepts_a_specific_rule_with_hypothetical_literals():
@@ -569,6 +578,45 @@ def test_rejects_rule_with_non_hypothetical_literal():
         SemanticParseResult.model_validate(data)
 
 
+@pytest.mark.parametrize(
+    "failure, path",
+    [
+        ("factuality", ("factuality",)),
+        ("reference", ("arguments", 0, "entity_id")),
+        ("quote", ("evidence", 0)),
+    ],
+)
+def test_rule_errors_preserve_nested_locations(failure, path):
+    data = valid_result_data()
+    literal = data["extraction"]["assertions"].pop()
+    literal["factuality"] = "hypothetical"
+    failed = deepcopy(literal)
+    if failure == "factuality":
+        failed["factuality"] = "asserted"
+    elif failure == "reference":
+        failed["arguments"][0]["entity_id"] = "unknown"
+    else:
+        failed["evidence"][0]["text"] = "Missing quote."
+    rule = {
+        "scope": "specific",
+        "antecedents": [literal],
+        "consequents": [literal],
+        "evidence": [{"text": "Mira left."}],
+    }
+    data["extraction"]["rules"] = [rule, {**rule, "consequents": [literal, failed]}]
+
+    with pytest.raises(ValidationError) as caught:
+        SemanticParseResult.model_validate(data)
+    assert caught.value.errors()[0]["loc"] == (
+        "extraction",
+        "rules",
+        1,
+        "consequents",
+        1,
+        *path,
+    )
+
+
 # ── Explicit entity tests ────────────────────────────────────────────────────
 
 
@@ -601,6 +649,25 @@ def test_defaults_missing_origin_to_explicit():
     result = SemanticParseResult.model_validate(data)
 
     assert result.extraction.entities[0].origin == "explicit"
+
+
+def test_explicit_entity_accepts_null_optional_fields_and_empty_evidence():
+    data = valid_result_data()
+    expected = SemanticParseResult.model_validate(data)
+    data["extraction"]["entities"][0].update(
+        content=None, evidence=[], symbolic_content=None
+    )
+    assert SemanticParseResult.model_validate(data) == expected
+
+
+def test_explicit_entity_rejects_null_evidence_before_origin_validation():
+    data = valid_result_data()
+    data["extraction"]["entities"][0].update(content="Forbidden", evidence=None)
+    with pytest.raises(ValidationError) as caught:
+        SemanticParseResult.model_validate(data)
+    (error,) = caught.value.errors()
+    assert error["loc"] == ("extraction", "entities", 0, "evidence")
+    assert error["type"] == "list_type"
 
 
 def test_rejects_explicit_entity_with_implicit_content():
@@ -772,8 +839,17 @@ def test_rejects_implicit_proposition_with_unknown_symbolic_argument():
     with pytest.raises(
         ValidationError,
         match="unknown entity",
-    ):
+    ) as caught:
         SemanticParseResult.model_validate(data)
+    assert caught.value.errors()[0]["loc"] == (
+        "extraction",
+        "entities",
+        len(data["extraction"]["entities"]) - 1,
+        "symbolic_content",
+        "arguments",
+        1,
+        "entity_id",
+    )
 
 
 def test_locates_implicit_proposition_evidence():

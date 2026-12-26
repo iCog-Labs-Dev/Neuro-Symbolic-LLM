@@ -14,9 +14,11 @@ hybrid-miner's SemanticDocument.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from reprlib import repr as short_repr
 from typing import Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 SEMANTIC_CONTRACT_VERSION: Final = "1.0.0"
 
@@ -26,10 +28,34 @@ _NO_WHITESPACE = r"^\S+$"
 _NOT_BLANK = r"\S"
 
 
+_FieldIssue = tuple[tuple[str | int, ...], object, str]
+
+
 class SemanticSchemaModel(BaseModel):
     """Base model shared by every structured semantic value."""
 
     model_config = ConfigDict(extra="forbid", validate_assignment=True)
+
+    def _field_error(
+        self, location: tuple[str | int, ...], value: object, message: str
+    ) -> ValidationError:
+        """Attach a cross-field failure to its location within this model."""
+        return self._field_errors([(location, value, message)])
+
+    def _field_errors(self, errors: list[_FieldIssue]) -> ValidationError:
+        """Keep separate field locations when reporting related failures together."""
+        return ValidationError.from_exception_data(
+            type(self).__name__,
+            [
+                {
+                    "type": "value_error",
+                    "loc": location,
+                    "input": value,
+                    "ctx": {"error": ValueError(message)},
+                }
+                for location, value, message in errors
+            ],
+        )
 
 
 # ── Source pointers ──────────────────────────────────────────────────────────
@@ -38,13 +64,26 @@ class SemanticSchemaModel(BaseModel):
 class SourceQuote(SemanticSchemaModel):
     """Exact words from the source text, located by occurrence number.
 
-    The model copies the words; SemanticParseResult.locate computes the
-    character offsets. ``occurrence`` selects which copy is meant when the
-    same words appear more than once (0 is the first).
+    The model copies the words. ``occurrence`` selects which copy to locate
+    when the same words appear more than once (0 is the first).
     """
 
     text: str = Field(pattern=_NOT_BLANK)
     occurrence: int = Field(default=0, ge=0)
+
+    def locate(self, source: str) -> tuple[int, int]:
+        """Return the half-open offsets of this occurrence in the source."""
+        start = -1
+
+        for _ in range(self.occurrence + 1):
+            start = source.find(self.text, start + 1)
+            if start == -1:
+                raise ValueError(
+                    f"Quote {short_repr(self.text)} occurrence {self.occurrence} "
+                    "is not in the source text"
+                )
+
+        return start, start + len(self.text)
 
 
 # ── Model output ─────────────────────────────────────────────────────────────
@@ -68,11 +107,23 @@ class PropositionSymbolicContent(SemanticSchemaModel):
     def validate_symbolic_content(self):
         if self.predicate == "Evaluation":
             if not self.relation:
-                raise ValueError("Evaluation symbolic content requires a relation")
+                raise self._field_error(
+                    ("relation",),
+                    self.relation,
+                    "Evaluation symbolic content requires a relation",
+                )
             if not self.fallback:
-                raise ValueError("Evaluation symbolic content requires fallback=true")
+                raise self._field_error(
+                    ("fallback",),
+                    self.fallback,
+                    "Evaluation symbolic content requires fallback=true",
+                )
         elif not self.arguments:
-            raise ValueError("Catalog predicates require symbolic arguments")
+            raise self._field_error(
+                ("arguments",),
+                self.arguments,
+                "Catalog predicates require symbolic arguments",
+            )
 
         return self
 
@@ -109,33 +160,60 @@ class SemanticEntity(SemanticSchemaModel):
     def validate_origin(self) -> SemanticEntity:
         if self.origin == "explicit":
             if self.mention is None:
-                raise ValueError("Explicit entities require a source mention")
+                raise self._field_error(
+                    ("mention",),
+                    self.mention,
+                    "Explicit entities require a source mention",
+                )
 
-            if (
-                self.content is not None
-                or self.evidence
-                or self.symbolic_content is not None
-            ):
-                raise ValueError(
-                    "Explicit entities cannot contain implicit "
-                    "content, evidence, or symbolic_content"
+            message = (
+                "Explicit entities cannot contain implicit "
+                "content, evidence, or symbolic_content"
+            )
+            if self.content is not None:
+                raise self._field_error(("content",), self.content, message)
+            if self.evidence:
+                raise self._field_error(("evidence",), self.evidence, message)
+            if self.symbolic_content is not None:
+                raise self._field_error(
+                    ("symbolic_content",), self.symbolic_content, message
                 )
 
         elif self.origin == "implicit":
             if self.entity_type != "Proposition":
-                raise ValueError("Only implicit propositions are supported")
+                raise self._field_error(
+                    ("entity_type",),
+                    self.entity_type,
+                    "Only implicit propositions are supported",
+                )
 
             if not self.content or not self.content.strip():
-                raise ValueError("Implicit propositions require semantic content")
+                raise self._field_error(
+                    ("content",),
+                    self.content,
+                    "Implicit propositions require semantic content",
+                )
 
             if not self.evidence:
-                raise ValueError("Implicit propositions require supporting evidence")
+                raise self._field_error(
+                    ("evidence",),
+                    self.evidence,
+                    "Implicit propositions require supporting evidence",
+                )
 
             if self.mention is not None:
-                raise ValueError("Implicit propositions cannot have a source mention")
+                raise self._field_error(
+                    ("mention",),
+                    self.mention,
+                    "Implicit propositions cannot have a source mention",
+                )
 
             if self.symbolic_content is None:
-                raise ValueError("Implicit propositions require symbolic_content")
+                raise self._field_error(
+                    ("symbolic_content",),
+                    self.symbolic_content,
+                    "Implicit propositions require symbolic_content",
+                )
 
         return self
 
@@ -204,14 +282,18 @@ class SemanticAssertion(SemanticSchemaModel):
         """
 
         if self.predicate == "Proposition":
-            raise ValueError(
+            raise self._field_error(
+                ("predicate",),
+                self.predicate,
                 "Proposition is an entity type, not an assertion predicate. "
                 "Represent implicit propositions as SemanticEntity "
-                "with entity_type='Proposition' and symbolic_content."
+                "with entity_type='Proposition' and symbolic_content.",
             )
 
         if self.predicate == "Evaluation" and not self.relation:
-            raise ValueError("Evaluation must specify a relation")
+            raise self._field_error(
+                ("relation",), self.relation, "Evaluation must specify a relation"
+            )
 
         return self
 
@@ -243,24 +325,46 @@ class SemanticRule(SemanticSchemaModel):
 
     evidence: list[SourceQuote] = Field(min_length=1)
 
+    def located_literals(self) -> Iterator[tuple[str, int, SemanticAssertion]]:
+        """Yield each literal with its field name and index within the rule."""
+        for index, literal in enumerate(self.antecedents):
+            yield "antecedents", index, literal
+        for index, literal in enumerate(self.consequents):
+            yield "consequents", index, literal
+
     @model_validator(mode="after")
     def validate_rule(self) -> SemanticRule:
         """Validate scope, variables, and hypothetical literals."""
 
         if self.scope == "universal" and not self.variables:
-            raise ValueError("Universal rules must contain variables")
+            raise self._field_error(
+                ("variables",), self.variables, "Universal rules must contain variables"
+            )
 
         if self.scope == "specific" and self.variables:
-            raise ValueError("Specific rules must not contain variables")
+            raise self._field_error(
+                ("variables",),
+                self.variables,
+                "Specific rules must not contain variables",
+            )
 
-        variable_ids = [variable.id for variable in self.variables]
-        if len(variable_ids) != len(set(variable_ids)):
-            raise ValueError("Rule variable IDs must be unique")
+        variable_ids: set[str] = set()
+        for index, variable in enumerate(self.variables):
+            if variable.id in variable_ids:
+                raise self._field_error(
+                    ("variables", index, "id"),
+                    variable.id,
+                    f"Rule variable IDs must be unique, got duplicate {short_repr(variable.id)}",
+                )
+            variable_ids.add(variable.id)
 
-        for literal in self.antecedents + self.consequents:
+        for field, index, literal in self.located_literals():
             if literal.factuality != "hypothetical":
-                raise ValueError(
-                    "Every assertion in a rule must have hypothetical factuality"
+                raise self._field_error(
+                    (field, index, "factuality"),
+                    literal.factuality,
+                    "Every assertion in a rule must have hypothetical factuality, "
+                    f"got {literal.factuality!r}",
                 )
 
         return self
@@ -284,28 +388,68 @@ class SemanticExtraction(SemanticSchemaModel):
         if not self.assertions and not self.rules:
             raise ValueError("Extraction must contain at least one assertion or rule")
 
-        entity_ids = [entity.id for entity in self.entities]
-        if len(entity_ids) != len(set(entity_ids)):
-            raise ValueError("Entity IDs must be unique")
+        known: set[str] = set()
+        for index, entity in enumerate(self.entities):
+            if entity.id in known:
+                raise self._field_error(
+                    ("entities", index, "id"),
+                    entity.id,
+                    f"Entity IDs must be unique, got duplicate {short_repr(entity.id)}",
+                )
+            known.add(entity.id)
 
-        known = set(entity_ids)
-        for entity in self.entities:
+        errors: list[_FieldIssue] = []
+        reported: set[str] = set()
+
+        def check_arguments(
+            arguments: list[SemanticArgument],
+            allowed: set[str],
+            path: tuple[str | int, ...],
+            proposition: str | None = None,
+        ) -> None:
+            """Report the first location of each missing ID in this scope."""
+            for slot, argument in enumerate(arguments):
+                identifier = argument.entity_id
+                if identifier in allowed or identifier in reported:
+                    continue
+                reported.add(identifier)
+                role = short_repr(argument.role)
+                if proposition is None:
+                    message = (
+                        f"Role {role} refers to unknown entity or rule variable "
+                        f"{short_repr(identifier)}. Use a declared ID."
+                    )
+                else:
+                    message = (
+                        f"Implicit proposition {short_repr(proposition)} references unknown entity "
+                        f"{short_repr(identifier)} for role {role}"
+                    )
+                errors.append(
+                    ((*path, "arguments", slot, "entity_id"), identifier, message)
+                )
+
+        for index, entity in enumerate(self.entities):
             if entity.symbolic_content is not None:
-                for argument in entity.symbolic_content.arguments:
-                    if argument.entity_id not in known:
-                        raise ValueError(
-                            f"Implicit proposition {entity.id!r} "
-                            f"references unknown entity "
-                            f"{argument.entity_id!r}"
-                        )
-        for assertion in self.assertions:
-            _require_known_arguments(assertion, known)
+                check_arguments(
+                    entity.symbolic_content.arguments,
+                    known,
+                    ("entities", index, "symbolic_content"),
+                    entity.id,
+                )
+        for index, assertion in enumerate(self.assertions):
+            check_arguments(assertion.arguments, known, ("assertions", index))
 
-        for rule in self.rules:
+        for index, rule in enumerate(self.rules):
+            # A variable is local to its own rule, even when other rules reuse its name.
+            reported.clear()
             allowed = known | {variable.id for variable in rule.variables}
-            for literal in rule.antecedents + rule.consequents:
-                _require_known_arguments(literal, allowed)
+            for field, slot, literal in rule.located_literals():
+                check_arguments(
+                    literal.arguments, allowed, ("rules", index, field, slot)
+                )
 
+        if errors:
+            raise self._field_errors(errors)
         return self
 
 
@@ -348,17 +492,6 @@ class ParserRoute(SemanticSchemaModel):
     run_discourse: bool
 
 
-def _require_known_arguments(assertion: SemanticAssertion, allowed: set[str]) -> None:
-    """Reject arguments that do not point to a declared entity or variable."""
-
-    for argument in assertion.arguments:
-        if argument.entity_id not in allowed:
-            raise ValueError(
-                f"{assertion.predicate} argument refers to an unknown entity "
-                f"or rule variable {argument.entity_id!r}"
-            )
-
-
 # ── Parse record ─────────────────────────────────────────────────────────────
 
 
@@ -392,6 +525,8 @@ class SemanticRepair(SemanticSchemaModel):
         "unresolved_pronoun",
         "rule_duplicate",
         "quote_case",
+        "content_dropped",
+        "model_correction",
     ]
     detail: str = Field(pattern=_NOT_BLANK)
 
@@ -428,42 +563,35 @@ class SemanticParseResult(SemanticSchemaModel):
     def locate(self, quote: SourceQuote) -> tuple[int, int]:
         """Return the half-open character offsets of a quote in the source text."""
 
-        source = self.document.source_text
-        start = -1
-
-        for _ in range(quote.occurrence + 1):
-            start = source.find(quote.text, start + 1)
-            if start == -1:
-                raise ValueError(
-                    f"Quote {quote.text!r} occurrence {quote.occurrence} "
-                    "is not in the source text"
-                )
-
-        return start, start + len(quote.text)
+        return quote.locate(self.document.source_text)
 
     @model_validator(mode="after")
     def validate_quotes(self) -> SemanticParseResult:
-        """Ensure all explicit mentions and supporting evidence
-        resolve inside the original source text.
-        """
-        quotes: list[SourceQuote] = []
+        """Resolve every mention and evidence quote at its extraction path."""
 
-        for entity in self.extraction.entities:
+        def check(quote: SourceQuote, *path: str | int) -> None:
+            try:
+                self.locate(quote)
+            except ValueError as error:
+                raise self._field_error(
+                    ("extraction", *path), quote.text, str(error)
+                ) from error
+
+        for index, entity in enumerate(self.extraction.entities):
             if entity.mention is not None:
-                quotes.append(entity.mention)
+                check(entity.mention, "entities", index, "mention")
+            for slot, quote in enumerate(entity.evidence):
+                check(quote, "entities", index, "evidence", slot)
 
-            quotes.extend(entity.evidence)
+        for index, assertion in enumerate(self.extraction.assertions):
+            for slot, quote in enumerate(assertion.evidence):
+                check(quote, "assertions", index, "evidence", slot)
 
-        for assertion in self.extraction.assertions:
-            quotes.extend(assertion.evidence)
-
-        for rule in self.extraction.rules:
-            quotes.extend(rule.evidence)
-
-            for literal in rule.antecedents + rule.consequents:
-                quotes.extend(literal.evidence)
-
-        for quote in quotes:
-            self.locate(quote)
+        for index, rule in enumerate(self.extraction.rules):
+            for slot, quote in enumerate(rule.evidence):
+                check(quote, "rules", index, "evidence", slot)
+            for field, position, literal in rule.located_literals():
+                for slot, quote in enumerate(literal.evidence):
+                    check(quote, "rules", index, field, position, "evidence", slot)
 
         return self

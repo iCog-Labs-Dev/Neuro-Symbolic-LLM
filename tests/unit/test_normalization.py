@@ -202,3 +202,19 @@ def test_restore_quote_case_recomputes_the_occurrence() -> None:
     assert restore_quote_case(
         {"entities": [{"mention": {"text": "buyer", "occurrence": 5}}]}, source
     ) == ({"entities": [{"mention": {"text": "buyer", "occurrence": 5}}]}, [])
+
+
+def test_normalization_error_preserves_raw_indices_across_skipped_entries():
+    argument = {"entity_id": "e1", "role": "  "}
+    literal = {"arguments": [None, argument]}
+    rule = {"consequents": [False, literal]}
+    candidate = {"rules": [None, rule]}
+    original = deepcopy(candidate)
+
+    with pytest.raises(SemanticNormalizationError) as caught:
+        normalize_extraction_payload(candidate)
+
+    assert (
+        str(caught.value) == "rules[1].consequents[1].arguments[1].role cannot be empty"
+    )
+    assert candidate == original

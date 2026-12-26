@@ -53,6 +53,63 @@ def test_parse_defaults_to_current_parse_result_json(backend, capsys):
     assert len(backend) == 2
 
 
+@pytest.mark.parametrize(
+    "profile_budget, override, expected",
+    [
+        (None, None, 1),
+        (2, None, 2),
+        (2, 0, 0),
+        (0, 2, 2),
+        (3, 1, 1),
+        ("invalid", 2, 2),
+    ],
+)
+def test_parse_correction_calls_follow_budget_precedence(
+    tmp_path, monkeypatch, capsys, profile_budget, override, expected
+):
+    profile = {"provider": "ollama", "model": "fake"}
+    if profile_budget is not None:
+        profile["max_corrections"] = profile_budget
+    config = tmp_path / "teacher.yaml"
+    config.write_text(
+        json.dumps({"active": "teacher", "profiles": {"teacher": profile}}),
+        encoding="utf-8",
+    )
+    calls = []
+
+    def generate(*, prompt, model):
+        calls.append(prompt)
+        if len(calls) == 1:
+            return '{"run_discourse": false}'
+        return "{}"
+
+    monkeypatch.setattr(
+        model_config, "create_backend", lambda profile: CallableBackend(generate)
+    )
+    args = ["--config", str(config), "parse", "Mira left."]
+    if override is not None:
+        args.extend(["--max-corrections", str(override)])
+    assert cli.main(args) == 1
+    assert "at least one assertion or rule" in capsys.readouterr().err
+    assert len(calls) == 2 + expected
+    assert sum("## VALIDATION CORRECTION" in prompt for prompt in calls) == expected
+
+
+@pytest.mark.parametrize("value", ["-1", "abc", "1.5"])
+def test_invalid_correction_budget_is_an_argument_error(value, capsys):
+    with pytest.raises(SystemExit) as error:
+        cli.main(["parse", "Mira left.", "--max-corrections", value])
+    assert error.value.code == 2
+    assert "--max-corrections: must be a nonnegative integer" in capsys.readouterr().err
+
+
+def test_distill_does_not_accept_a_teacher_budget(capsys):
+    with pytest.raises(SystemExit) as error:
+        cli.main(["distill", "Mira left.", "--max-corrections", "2"])
+    assert error.value.code == 2
+    assert "unrecognized arguments: --max-corrections" in capsys.readouterr().err
+
+
 def test_parse_metta_is_a_derived_view(backend, capsys):
     assert cli.main(["parse", "Mira left.", "--format", "metta"]) == 0
 

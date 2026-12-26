@@ -21,6 +21,7 @@ from parser.semantic.schema import SEMANTIC_CONTRACT_VERSION, SemanticParseResul
 from parser.semantic.semantic_parser import (
     DistilledSemanticParser,
     ModelGenerationError,
+    SemanticCheckerError,
     SemanticParseError,
 )
 
@@ -41,13 +42,39 @@ def add_catalog_arguments(arguments: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_correction_argument(arguments: argparse.ArgumentParser) -> None:
+    """Allow a per-document correction budget on teacher commands."""
+
+    def budget(value: str) -> int:
+        if not value.isdecimal():
+            raise argparse.ArgumentTypeError("must be a nonnegative integer")
+        return int(value)
+
+    arguments.add_argument(
+        "--max-corrections",
+        type=budget,
+        metavar="N",
+        help="maximum teacher corrections per document (0 disables, default: profile or 1)",
+    )
+
+
 def add_document_export_arguments(arguments: argparse.ArgumentParser) -> None:
     """Register source, output, and operational export options."""
-    arguments.add_argument(
+    source = arguments.add_mutually_exclusive_group(required=True)
+    source.add_argument(
         "--input",
-        required=True,
         type=Path,
         help="UTF-8 text with one sentence per line, or a JSONL source/pilot manifest",
+    )
+    source.add_argument(
+        "--retry-rejected",
+        type=Path,
+        metavar="JSONL",
+        help=(
+            "correct validation and malformed_correction rows from saved JSON and errors "
+            "without repeating routing or extraction. Other rows are copied. "
+            "Use new output paths for a fresh replay."
+        ),
     )
     arguments.add_argument(
         "--output", required=True, type=Path, help="accepted parse-result JSONL"
@@ -78,17 +105,20 @@ def add_document_export_arguments(arguments: argparse.ArgumentParser) -> None:
         help="render asserted-only MeTTa in the sidecar; parse results remain complete",
     )
     arguments.add_argument(
-        "--resume", action="store_true", help="resume a matching interrupted export"
+        "--resume",
+        action="store_true",
+        help="continue an interrupted export or replay with the same input, settings and outputs",
     )
     arguments.add_argument(
         "--progress-every",
         type=int,
         default=5,
-        help="checkpoint/report interval (default: 100 records)",
+        help="checkpoint/report interval (default: %(default)s records)",
     )
     arguments.add_argument(
         "--corpus-id", help="namespace for sentence or manifest inputs"
     )
+    _add_correction_argument(arguments)
     add_document_target_arguments(arguments)
 
 
@@ -159,6 +189,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
         default="json",
         help="parse-result JSON or its derived MeTTa view",
     )
+    _add_correction_argument(parse)
     add_catalog_arguments(parse)
     convert = commands.add_parser(
         "convert-to-pairs",
@@ -247,6 +278,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
         "e2e",
         help="teacher extraction, source-disjoint splits, student training, and held-out evaluation",
     )
+    _add_correction_argument(e2e)
     sources = e2e.add_mutually_exclusive_group()
     sources.add_argument("--input", type=Path, help="sentence TXT or source JSONL")
     sources.add_argument("--sentences", nargs="+", help="sentences supplied directly")
@@ -310,6 +342,7 @@ def _run_parse(arguments: argparse.Namespace) -> None:
     parser = build_reference_semantic_parser(
         arguments.config,
         profile_name=arguments.profile,
+        max_corrections=arguments.max_corrections,
         catalog=command_catalog(arguments),
     )
     _print_document(
@@ -599,6 +632,7 @@ def _run_e2e(arguments: argparse.Namespace) -> int:
                 argparse.Namespace(
                     config=arguments.config,
                     profile=arguments.profile,
+                    max_corrections=arguments.max_corrections,
                     input=input_path,
                     output=documents,
                     rejected_output=root / "rejected.jsonl",
@@ -730,7 +764,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if arguments.command == "e2e":
             return _run_e2e(arguments)
         handlers[arguments.command](arguments)
-    except (ModelGenerationError, OSError, SemanticParseError, ValueError) as error:
+    except (
+        ModelGenerationError,
+        SemanticCheckerError,
+        OSError,
+        SemanticParseError,
+        ValueError,
+    ) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
     return 0
