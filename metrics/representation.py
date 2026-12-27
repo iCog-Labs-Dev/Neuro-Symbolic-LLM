@@ -9,7 +9,7 @@ detached and fixed, with reductions over valid tokens, features, steps and sites
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 import jax
@@ -50,6 +50,44 @@ def compressibility_curve(
         raise ValueError(f"Ranks must be >= 1, got {ranks[0]}.")
     reference = deltas[ranks[-1]]
     return {r: residual_compressibility(deltas[r], reference, eps) for r in ranks}
+
+
+MIN_REFERENCE_IMPROVEMENT = 0.02
+
+
+def guarded_compressibility(
+    deltas: Mapping[int, float],
+    min_reference: float = MIN_REFERENCE_IMPROVEMENT,
+) -> dict:
+    if min_reference <= 0:
+        raise ValueError(f"min_reference must be > 0, got {min_reference!r}")
+    clean = {
+        int(r): float(v)
+        for r, v in deltas.items()
+        if v is not None and float(v) == float(v) and abs(float(v)) != float("inf")
+    }
+    if any(r < 1 for r in clean):
+        raise ValueError("Ranks must be >= 1.")
+    out: dict = {
+        "status": "insufficient_ranks",
+        "reference_rank": None,
+        "reference_improvement": None,
+        "min_reference": min_reference,
+        "negative_ranks": sorted(r for r, v in clean.items() if v < 0),
+        "curve": None,
+    }
+    if len(clean) < 2:
+        return out
+    ref_rank = max(clean)
+    ref = clean[ref_rank]
+    out["reference_rank"] = ref_rank
+    out["reference_improvement"] = ref
+    if ref < min_reference:
+        out["status"] = "unreliable_reference"
+        return out
+    out["status"] = "ok"
+    out["curve"] = {r: clean[r] / ref for r in sorted(clean)}
+    return out
 
 
 def residual_norm_ratio(
@@ -118,6 +156,102 @@ def gradient_conflict(grad_a: Any, grad_b: Any, eps: float = 1e-12) -> jax.Array
     nb = jnp.sqrt(sum(jnp.sum(jnp.square(y.astype(jnp.float32))) for y in leaves_b))
     cos = dot / jnp.maximum(na * nb, eps)
     return jnp.maximum(-cos, 0.0)
+
+
+def _flatten_tree(tree: Any, name: str) -> jax.Array:
+    leaves = jax.tree_util.tree_leaves(tree)
+    if not leaves:
+        raise ValueError(f"{name} is empty")
+    return jnp.concatenate(
+        [jnp.ravel(jnp.asarray(leaf, dtype=jnp.float32)) for leaf in leaves]
+    )
+
+
+def gradient_conflict_summary(
+    gradients: Mapping[Any, Any] | Sequence[Any] | jax.Array,
+    eps: float = 1e-12,
+) -> dict[str, Any]:
+    """Summarize pairwise gradient conflict over tasks.
+
+    ``gradients`` may be a mapping from independently named tasks to gradient
+    PyTrees, a sequence of PyTrees, or an array stacked on its first axis. Pairs
+    containing a zero-norm gradient are excluded rather than scored as agreement.
+    """
+    if eps < 0:
+        raise ValueError(f"eps must be >= 0, got {eps!r}")
+    if isinstance(gradients, Mapping):
+        labels = tuple(gradients)
+        trees = tuple(gradients.values())
+    elif hasattr(gradients, "shape"):
+        array = jnp.asarray(gradients)
+        if array.ndim < 1:
+            raise ValueError("gradients must have a task axis")
+        labels = tuple(range(array.shape[0]))
+        trees = tuple(array[index] for index in range(array.shape[0]))
+    elif isinstance(gradients, Sequence) and not isinstance(gradients, str | bytes):
+        labels = tuple(range(len(gradients)))
+        trees = tuple(gradients)
+    else:
+        raise ValueError("gradients must be a mapping, sequence, or stacked array")
+
+    n_tasks = len(trees)
+    if n_tasks == 0:
+        raise ValueError("gradients are empty")
+    structure = jax.tree_util.tree_structure(trees[0])
+    if any(jax.tree_util.tree_structure(tree) != structure for tree in trees[1:]):
+        raise ValueError("all task gradients must have the same PyTree structure")
+    vectors = [_flatten_tree(tree, "gradient") for tree in trees]
+    if any(vector.shape != vectors[0].shape for vector in vectors[1:]):
+        raise ValueError("all task gradients must have equal leaf shapes")
+    stacked = jnp.stack(vectors)
+    norms = jnp.linalg.norm(stacked, axis=1)
+    valid_tasks = norms > eps
+    denominators = norms[:, None] * norms[None, :]
+    valid_matrix = valid_tasks[:, None] & valid_tasks[None, :]
+    cosine = jnp.where(
+        valid_matrix,
+        (stacked @ stacked.T) / jnp.maximum(denominators, eps),
+        jnp.nan,
+    )
+    cosine = jnp.clip(cosine, -1.0, 1.0)
+    conflict = jnp.maximum(-cosine, 0.0)
+    diagonal = jnp.eye(n_tasks, dtype=bool)
+    conflict = jnp.where(diagonal & valid_matrix, 0.0, conflict)
+
+    pair_mask = jnp.triu(jnp.ones((n_tasks, n_tasks), dtype=bool), k=1)
+    pair_mask &= valid_matrix
+    pair_count = jnp.sum(pair_mask)
+    conflict_sum = jnp.sum(jnp.where(pair_mask, conflict, 0.0))
+    mean_conflict = jnp.where(pair_count > 0, conflict_sum / pair_count, jnp.nan)
+    max_conflict = jnp.where(
+        pair_count > 0,
+        jnp.max(jnp.where(pair_mask, conflict, -jnp.inf)),
+        jnp.nan,
+    )
+    fraction_conflicting = jnp.where(
+        pair_count > 0,
+        jnp.sum(pair_mask & (cosine < 0)) / pair_count,
+        jnp.nan,
+    )
+    pair_count_host = int(jax.device_get(pair_count))
+    return {
+        "status": "ok" if pair_count_host else "unavailable",
+        "reason": None if pair_count_host else "fewer than two nonzero gradients",
+        "labels": labels,
+        "n_tasks": n_tasks,
+        "pair_count": pair_count,
+        "valid_tasks": valid_tasks,
+        "cosine": cosine,
+        "conflict": conflict,
+        "mean": mean_conflict,
+        "mean_conflict": mean_conflict,
+        "max": max_conflict,
+        "max_conflict": max_conflict,
+        "fraction_conflicting": fraction_conflicting,
+    }
+
+
+summarize_gradient_conflicts = gradient_conflict_summary
 
 
 def _masked_mean(x, mask=None):
@@ -264,13 +398,17 @@ __all__ = [
     "compressibility_curve",
     "direction_redundancy",
     "gradient_conflict",
+    "gradient_conflict_summary",
+    "guarded_compressibility",
     "hep_nudge",
     "hep_nudge_loss",
     "loss_improvement",
+    "MIN_REFERENCE_IMPROVEMENT",
     "output_error",
     "residual_compressibility",
     "residual_norm_ratio",
     "residual_redundancy",
     "settling_loss",
+    "summarize_gradient_conflicts",
     "v_hidden_size",
 ]

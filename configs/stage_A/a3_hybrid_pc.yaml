@@ -9,6 +9,9 @@ adapter:
   layers: null
   seed: 42
 
+training:
+  learning_rate: 1.0e-3
+
 a3_hybrid:
   infer_steps: 4
   eta_z: 0.1

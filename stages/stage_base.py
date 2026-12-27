@@ -85,6 +85,7 @@ class TrainingConfig:
     epochs: int = 3
     learning_rate: float = 1.0e-3
     eval_batches: int = 8
+    test_batches: int = 8
     log_every: int = 10
     seed: int = 0
     # Fresh Adam moments at each domain boundary.
@@ -93,7 +94,13 @@ class TrainingConfig:
     jit: bool = True
 
     def __post_init__(self) -> None:
-        for name in ("seq_len", "batch_size", "eval_batches", "log_every"):
+        for name in (
+            "seq_len",
+            "batch_size",
+            "eval_batches",
+            "test_batches",
+            "log_every",
+        ):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be >= 1, got {getattr(self, name)}")
         if self.epochs < 0:
